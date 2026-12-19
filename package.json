@@ -8,6 +8,10 @@
     "bun": ">=1.5.0"
   },
   "scripts": {
+    "dev": "bun --hot src/server/main.ts",
+    "start": "bun src/server/main.ts",
+    "cli": "bun src/cli/agentCli.ts",
+    "build:cli": "bun compile --trim --outfile=dist/guruguru-manga-cli src/cli/agentCli.ts",
     "check": "bun check",
     "lint": "bun lint",
     "fmt": "bun fmt",

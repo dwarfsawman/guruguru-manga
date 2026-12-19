@@ -1,0 +1,369 @@
+/**
+ * ADR-004 共通 Command API プロトコル定義（Zod スキーマ）。
+ *
+ * 人間の GUI ドロップ確定（`actor: "human"`）も、外部エージェントの AOT CLI 操作（`actor: "agent"`）も、
+ * すべて同一の `CommandEnvelope` としてサーバーへ送信し、楽観ロック `expectedVersion`・幾何検証・
+ * `Bun.diff` 構造差分ログ記録を強制する。
+ */
+import { z } from "zod";
+import type {
+  CastDefinition,
+  CastTier,
+  PanelSlot,
+  ReferenceRole,
+  ReferenceSlot,
+  Revision,
+  RevisionKind,
+  Slot,
+  StorySectionMemory,
+} from "./domain";
+import {
+  FeedbackPinV04Schema,
+  ProtrusionSpecV04Schema,
+  SpecPageV04Schema,
+  StagePawnV04Schema,
+  type SpecPageV04,
+  type SpecPreflightDiagnostic,
+} from "./specV04";
+
+export const COMMAND_ACTORS = ["human", "agent"] as const;
+export type CommandActor = (typeof COMMAND_ACTORS)[number];
+
+const FiniteNum = z.number().finite();
+const PointPair = z.tuple([FiniteNum, FiniteNum]);
+
+const CastTierSchema: z.ZodType<CastTier> = z.enum([
+  "principal",
+  "supporting",
+  "mob",
+]);
+
+export const CastDefinitionSchema: z.ZodType<CastDefinition> = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  tier: CastTierSchema,
+  appearancePrompt: z.string(),
+});
+
+export const ReferenceRoleSchema: z.ZodType<ReferenceRole> = z.enum([
+  "front_face",
+  "full_body",
+  "turnaround_front",
+  "turnaround_side",
+  "turnaround_back",
+  "expressions",
+  "background_anchor",
+  "prop",
+  "style",
+]);
+
+export const RevisionKindSchema: z.ZodType<RevisionKind> = z.enum([
+  "txt2img",
+  "inpaint",
+  "cutout",
+]);
+
+export const CreateProjectCommandSchema = z.object({
+  type: z.literal("create-project"),
+  projectId: z.string().min(1).optional(),
+  title: z.string().min(1),
+  readingDirection: z.enum(["rtl", "ltr"]).default("rtl"),
+  aspectRatio: z
+    .tuple([FiniteNum.positive(), FiniteNum.positive()])
+    .default([182, 257]),
+  fountainSource: z.string().default(""),
+  casts: z.array(CastDefinitionSchema).default([]),
+});
+
+export const UpdateScriptCommandSchema = z.object({
+  type: z.literal("update-script"),
+  projectId: z.string().min(1),
+  fountainSource: z.string(),
+});
+
+export const UpsertCastCommandSchema = z.object({
+  type: z.literal("upsert-cast"),
+  projectId: z.string().min(1),
+  cast: CastDefinitionSchema,
+});
+
+export const UpsertStorySectionCommandSchema = z.object({
+  type: z.literal("upsert-story-section"),
+  projectId: z.string().min(1),
+  orderIndex: z.number().int().min(0).default(0),
+  section: z.object({
+    id: z.string().min(1),
+    title: z.string().min(1),
+    locationTag: z.string().default(""),
+    timeOfDayTag: z.string().default(""),
+    castVariants: z.record(z.string(), z.string()).default({}),
+    backgroundAnchors: z.record(z.string(), z.string()).default({}),
+    propSlotIds: z.array(z.string().min(1)).max(2).default([]),
+    styleSlotId: z.string().min(1).nullable().default(null),
+  }),
+});
+
+export const CreatePageCommandSchema = z.object({
+  type: z.literal("create-page"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1).optional(),
+  pageNumber: z.number().int().min(1).optional(),
+  storySectionId: z.string().min(1).nullable().optional(),
+  /** 内蔵レイアウトテンプレート ID（例: "builtin:three-hero-top"）。 */
+  presetId: z.string().min(1).optional(),
+  /** 外部 JSON5 レイアウトテンプレート文字列（`Bun.JSON5.parse` で取り込み）。 */
+  externalTemplateJson5: z.string().min(1).optional(),
+  /** 直接 SPEC v0.4 標準オブジェクトを指定する場合。 */
+  spec: SpecPageV04Schema.optional(),
+});
+
+export const ReplacePageSpecCommandSchema = z.object({
+  type: z.literal("replace-page-spec"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  spec: SpecPageV04Schema,
+});
+
+export const MovePanelVertexCommandSchema = z.object({
+  type: z.literal("move-panel-vertex"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  panelId: z.string().min(1),
+  vertexIndex: z.number().int().min(0),
+  position: PointPair,
+});
+
+export const SplitPanelCommandSchema = z.object({
+  type: z.literal("split-panel"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  panelId: z.string().min(1),
+  newPanelId: z.string().min(1).optional(),
+  lineStart: PointPair,
+  lineEnd: PointPair,
+  gutter: FiniteNum.min(0).max(0.2).default(0.02),
+});
+
+export const SlideSharedBoundaryCommandSchema = z.object({
+  type: z.literal("slide-shared-boundary"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  boundaryId: z.string().min(1),
+  delta: FiniteNum,
+});
+
+export const UpsertStagePawnCommandSchema = z.object({
+  type: z.literal("upsert-stage-pawn"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  panelId: z.string().min(1),
+  pawn: StagePawnV04Schema,
+});
+
+export const RemoveStagePawnCommandSchema = z.object({
+  type: z.literal("remove-stage-pawn"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  panelId: z.string().min(1),
+  pawnId: z.string().min(1),
+});
+
+export const AddFeedbackPinCommandSchema = z.object({
+  type: z.literal("add-feedback-pin"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  panelId: z.string().min(1),
+  pin: FeedbackPinV04Schema,
+});
+
+export const ResolveFeedbackPinCommandSchema = z.object({
+  type: z.literal("resolve-feedback-pin"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  panelId: z.string().min(1),
+  pinId: z.string().min(1),
+  resolved: z.boolean().default(true),
+});
+
+export const SetPanelProtrusionCommandSchema = z.object({
+  type: z.literal("set-panel-protrusion"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  panelId: z.string().min(1),
+  protrusion: ProtrusionSpecV04Schema.nullable(),
+});
+
+export const AutoLayoutBalloonsCommandSchema = z.object({
+  type: z.literal("auto-layout-balloons"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  seed: z.number().int().default(1),
+  avoidZones: z
+    .array(
+      z.object({
+        x: FiniteNum,
+        y: FiniteNum,
+        width: FiniteNum.positive(),
+        height: FiniteNum.positive(),
+        label: z.string().optional(),
+      }),
+    )
+    .default([]),
+  items: z.array(
+    z.object({
+      id: z.string().min(1),
+      text: z.string().min(1),
+      speakerCastId: z.string().min(1).nullable().optional(),
+      speakerLabel: z.string().default(""),
+      semanticKind: z
+        .enum(["dialogue", "monologue", "narration", "sfx"])
+        .default("dialogue"),
+      preferredPanelId: z.string().min(1).nullable().optional(),
+    }),
+  ),
+});
+
+export const EnsureReferenceSlotCommandSchema = z.object({
+  type: z.literal("ensure-reference-slot"),
+  projectId: z.string().min(1),
+  slotId: z.string().min(1).optional(),
+  role: ReferenceRoleSchema,
+  castId: z.string().min(1).nullable().default(null),
+  variantId: z.string().min(1).default("base"),
+  tag: z.string().min(1).nullable().default(null),
+});
+
+export const RecordRevisionCommandSchema = z.object({
+  type: z.literal("record-revision"),
+  projectId: z.string().min(1),
+  slotId: z.string().min(1),
+  revisionId: z.string().min(1).optional(),
+  parentId: z.string().min(1).nullable().default(null),
+  kind: RevisionKindSchema,
+  imagePath: z.string().min(1),
+  maskPath: z.string().min(1).nullable().default(null),
+  auditScore: FiniteNum.min(0).max(1).nullable().default(null),
+});
+
+export const ActivateRevisionCommandSchema = z.object({
+  type: z.literal("activate-revision"),
+  projectId: z.string().min(1),
+  slotId: z.string().min(1),
+  revisionId: z.string().min(1),
+});
+
+export const MangaCommandSchema = z.discriminatedUnion("type", [
+  CreateProjectCommandSchema,
+  UpdateScriptCommandSchema,
+  UpsertCastCommandSchema,
+  UpsertStorySectionCommandSchema,
+  CreatePageCommandSchema,
+  ReplacePageSpecCommandSchema,
+  MovePanelVertexCommandSchema,
+  SplitPanelCommandSchema,
+  SlideSharedBoundaryCommandSchema,
+  UpsertStagePawnCommandSchema,
+  RemoveStagePawnCommandSchema,
+  AddFeedbackPinCommandSchema,
+  ResolveFeedbackPinCommandSchema,
+  SetPanelProtrusionCommandSchema,
+  AutoLayoutBalloonsCommandSchema,
+  EnsureReferenceSlotCommandSchema,
+  RecordRevisionCommandSchema,
+  ActivateRevisionCommandSchema,
+]);
+
+export type MangaCommand = z.infer<typeof MangaCommandSchema>;
+
+export const CommandEnvelopeSchema = z.object({
+  actor: z.enum(COMMAND_ACTORS),
+  command: MangaCommandSchema,
+});
+
+export type CommandEnvelope = z.infer<typeof CommandEnvelopeSchema>;
+
+// --- 永続化エンティティ & レスポンス型 ---
+
+export interface ProjectRecord {
+  id: string;
+  title: string;
+  readingDirection: "rtl" | "ltr";
+  aspectRatio: [number, number];
+  fountainSource: string;
+  casts: CastDefinition[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PageRecord {
+  id: string;
+  projectId: string;
+  pageNumber: number;
+  storySectionId: string | null;
+  version: number;
+  spec: SpecPageV04;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StorySectionRecord extends StorySectionMemory {
+  orderIndex: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CommandLogRecord {
+  id: string;
+  projectId: string;
+  pageId: string | null;
+  actor: CommandActor;
+  commandType: MangaCommand["type"];
+  expectedVersion: number | null;
+  resultingVersion: number | null;
+  payloadJson: string;
+  /** `Bun.diff.createPatch` による変更前後の unified diff（初回作成や差分なしは null）。 */
+  diffPatch: string | null;
+  createdAt: string;
+}
+
+export interface ProjectSnapshot {
+  project: ProjectRecord;
+  storySections: StorySectionRecord[];
+  pages: PageRecord[];
+  slots: Slot[];
+  revisions: Revision[];
+}
+
+export interface CommandExecutionOutcome {
+  commandType: MangaCommand["type"];
+  projectId: string;
+  page?: PageRecord;
+  project?: ProjectRecord;
+  storySection?: StorySectionRecord;
+  slot?: PanelSlot | ReferenceSlot;
+  revision?: Revision;
+  rolledBackToParent?: boolean;
+  regenerationRoute?: "txt2img" | "inpaint" | "noop";
+  diagnostics: SpecPreflightDiagnostic[];
+  logEntry: CommandLogRecord;
+}
+
+export interface ProjectSseEvent {
+  eventId: string;
+  projectId: string;
+  pageId: string | null;
+  version: number | null;
+  actor: CommandActor;
+  commandType: MangaCommand["type"];
+  timestamp: string;
+}
