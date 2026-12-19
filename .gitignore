@@ -1,0 +1,17 @@
+node_modules/
+dist/
+tmp/
+data/
+outputs/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+.env
+.env.*
+!.env.example
+native/target/
+native/**/target/
+*.exe
+.server.log
+.server.err.log
