@@ -1,0 +1,197 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "flux3_klein_sd_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_4b_int8_convrot.safetensors",
+      "type": "flux2"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux2_vae.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "EmptyFlux2LatentImage",
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    }
+  },
+  "5": {
+    "class_type": "CLIPTextEncodeFlux",
+    "inputs": {
+      "clip": ["2", 0],
+      "clip_l": "",
+      "t5xxl": "",
+      "guidance": 3.5
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncodeFlux",
+    "inputs": {
+      "clip": ["2", 0],
+      "clip_l": "",
+      "t5xxl": "",
+      "guidance": 3.5
+    }
+  },
+  "101": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "guruguru-dummy.png" }
+  },
+  "102": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "guruguru-dummy.png" }
+  },
+  "103": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "guruguru-dummy.png" }
+  },
+  "104": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "guruguru-dummy.png" }
+  },
+  "105": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "guruguru-dummy.png" }
+  },
+  "106": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "guruguru-dummy.png" }
+  },
+  "107": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "guruguru-dummy.png" }
+  },
+  "108": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "guruguru-dummy.png" }
+  },
+  "109": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "guruguru-dummy.png" }
+  },
+  "110": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "guruguru-dummy.png" }
+  },
+  "201": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["101", 0], "vae": ["3", 0] }
+  },
+  "202": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["102", 0], "vae": ["3", 0] }
+  },
+  "203": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["103", 0], "vae": ["3", 0] }
+  },
+  "204": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["104", 0], "vae": ["3", 0] }
+  },
+  "205": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["105", 0], "vae": ["3", 0] }
+  },
+  "206": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["106", 0], "vae": ["3", 0] }
+  },
+  "207": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["107", 0], "vae": ["3", 0] }
+  },
+  "208": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["108", 0], "vae": ["3", 0] }
+  },
+  "209": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["109", 0], "vae": ["3", 0] }
+  },
+  "210": {
+    "class_type": "VAEEncode",
+    "inputs": { "pixels": ["110", 0], "vae": ["3", 0] }
+  },
+  "301": {
+    "class_type": "ReferenceLatent",
+    "inputs": { "conditioning": ["5", 0] }
+  },
+  "302": {
+    "class_type": "ReferenceLatent",
+    "inputs": { "conditioning": ["301", 0] }
+  },
+  "303": {
+    "class_type": "ReferenceLatent",
+    "inputs": { "conditioning": ["302", 0] }
+  },
+  "304": {
+    "class_type": "ReferenceLatent",
+    "inputs": { "conditioning": ["303", 0] }
+  },
+  "305": {
+    "class_type": "ReferenceLatent",
+    "inputs": { "conditioning": ["304", 0] }
+  },
+  "306": {
+    "class_type": "ReferenceLatent",
+    "inputs": { "conditioning": ["305", 0] }
+  },
+  "307": {
+    "class_type": "ReferenceLatent",
+    "inputs": { "conditioning": ["306", 0] }
+  },
+  "308": {
+    "class_type": "ReferenceLatent",
+    "inputs": { "conditioning": ["307", 0] }
+  },
+  "309": {
+    "class_type": "ReferenceLatent",
+    "inputs": { "conditioning": ["308", 0] }
+  },
+  "310": {
+    "class_type": "ReferenceLatent",
+    "inputs": { "conditioning": ["309", 0] }
+  },
+  "400": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["1", 0],
+      "positive": ["310", 0],
+      "negative": ["6", 0],
+      "latent_image": ["4", 0],
+      "seed": 1,
+      "steps": 16,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    }
+  },
+  "401": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["400", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "402": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["401", 0],
+      "filename_prefix": "guruguru_flux3_bbox"
+    }
+  }
+}

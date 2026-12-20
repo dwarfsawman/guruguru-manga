@@ -296,7 +296,8 @@ describe("Script fixtures & local manga font smoke verification", () => {
         sum + scene.elements.filter((el) => el.type === "dialogue").length,
       0,
     );
-    expect(totalDialogues).toBe(233);
+    // 231 true @speaker dialogues (monitor display lines like 《生命維持限界》 / 《出力低下》 are action, not speakers)
+    expect(totalDialogues).toBe(231);
   });
 
   test("fontkit scanner discovers installed fonts and resolves manga font ID", () => {

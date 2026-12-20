@@ -1,0 +1,69 @@
+---
+name: manga-production
+description: Produce complete manga episodes from .fountain scripts to 5-layer PhotoCraft PSD, PDF, PNG, and reading-order dialogue files in guruguru-manga strictly via its self-descriptive Agent CLI without reading implementation source files.
+---
+
+# `guruguru-manga` Manga Production Skill
+
+Use this skill whenever the user asks to storyboard, generate, audit, or export manga pages/episodes from a `.fountain` script in `guruguru-manga`.
+
+## Golden Rule: Zero Source-Code Reading (`src/` and `native/` Forbidden)
+
+**NEVER** read, grep, or inspect files under `src/` or `native/` to figure out CLI flags, enum values, layout presets, sizing rules, or error causes — neither in the primary agent nor in any delegated subagent. Always use the complete built-in public spec first:
+
+- `bun run cli workflow --json` (complete machine-readable spec: 12 steps, `.enums`, `.dialogueAndSizingGuidelines`, `.layoutCatalog`, `.subagentDelegationPolicy`; human text via `bun run cli workflow`)
+- `bun run cli presets --panel-count <1..6>` (live built-in presets with `description`, `emphasizedSlotOrder`, `figureSlotOrder`, `hasBleed`, `areaProfile`, and reading-order `orderedPanels`)
+- `bun run cli <subcommand> --help`
+- `bun run cli schema [--command <type>]`
+- Full cookbook, prompt templates & worked 22-page `ALICE//REBOOT` Episode 1 reference: [`docs/PLAYBOOK.md`](../../../docs/PLAYBOOK.md)
+
+## Allowed Enums & Constraints Cheatsheet (Matches `workflow --json`)
+
+- `readingDirection`: `rtl | ltr` · `castTier`: `principal | supporting | mob`
+- `referenceRole`: `front_face | full_body | turnaround_front | turnaround_side | turnaround_back | expressions | background_anchor | prop | style` (note: `style` / `prop`, NOT `style_anchor` / `prop_anchor`)
+- `visualScale` (`match-layouts`): `small | medium | large | splash` · optional `requiredRole: "figure"` (**required** for `match-layouts` to select `builtin:three-figure-left` / `builtin:four-figure-left`, otherwise rejected as `figure-slot-unwanted`)
+- `shotScale`: `closeup | medium | wide | establishing` (clear via `none`; `closeup` allows **at most 1 pawn** for `actor=agent`)
+- `backgroundMode`: `scene | effect | blank` (`effect` / `blank` auto-omit StorySection background anchors)
+- `protrusionEdges`: `top | right | bottom | left` · `bodyFacing8`: `N | NE | E | SE | S | SW | W | NW` · `cameraElevation`: `worm | low | eye | high | bird`
+- `semanticKind`: `dialogue | monologue | narration | sfx` · `writingMode`: `vertical-rl | horizontal-tb`
+- `balloonStyle`: `normal | thought | shout | telecom | machine | vo | caption | monitor`
+- `balloonShape`: `ellipse | rounded | cloud | jagged | thought | compound | spike | roundRect | caption`
+- `sfxStage`: `draft | clean` · `toneMode`: `color | grayscale | halftone` · `decisionModel`: `gemini-decision-2 | jev-1.16.0`
+- **Sizing bounds**: 1–6 panels/page (3–5 recommended); 4–28 chars/balloon sweet spot (auto-`compound` >= 34 chars, 900 chars/page cap); `fontSize` default `0.022`, min `0.012`, max `0.2`, shrink sequence `0.0185 -> 0.016 -> 0.014 -> 0.012`; `--bg-anchors` default fallback key is `establishing=<bgSlotId>`.
+
+## Subagent Delegation & Self-Healing Error Recovery
+
+- **Subagent Rule**: Whenever delegating storyboarding, directing, or CLI execution to subagents, **explicitly forbid inspecting `src/` or `native/`** in the subagent brief and supply `bun run cli workflow --json` output or [`docs/PLAYBOOK.md`](../../../docs/PLAYBOOK.md) as their sole specification (templates are in `docs/PLAYBOOK.md` §0-3).
+- **Self-Healing Loop**: On any HTTP `404` / `409` / `422` or `cli-error` response, **do not inspect source files**. Read the structured JSON fields directly:
+  - `409 version-conflict` -> inspect `latestPage.version` / `hint` and retry with `--expected-version <currentVersion>`.
+  - `422 cast-tier-gate-failed` -> run every command in `recoveryCommands` (`prepare-references` / `upsert-cast`), then retry `generate-panel`.
+  - `422 validation-error` -> inspect `hint` and `issues[].{path,expected,received,hint}` (e.g., allowed enums, preset IDs, or `--shot-scale medium` for `closeup-crowding`).
+  - `balloon-unplaced` diagnostic -> inspect `diagnostics[].{balloonId,panelId,details,hint}` and retry `auto-balloons` with smaller `fontSize` (`0.0185 -> 0.016 -> 0.014 -> 0.012`), split text, or re-match layout.
+
+## Standard Production Procedure (Strictly via Command API / CLI)
+
+1. **Environment & Health Check (Phase 0)**
+   - Ensure the server is running (`bun run dev` or `startMangaServer`) and run `bun run cli health --server <url>`.
+   - Check `compositorAvailable`, `photocraftCliAvailable`, and `providers.useFakeByDefault` (offline environments automatically fall back to `--provider fake`).
+2. **Parse Script & Budget Pages (Phase 1)**
+   - Run `bun run cli parse-script --script <path.fountain>` to get scenes, dialogue counts, and unique speakers.
+   - Plan 3–5 beats per page (for full episodes, delegate act-by-act storyboarding in parallel to subagents).
+3. **Bootstrap Project, Casts, References & StorySections (Phase 2)**
+   - `create-project --id <id> --title "<title>" --script <path.fountain> --dir rtl`
+   - `upsert-cast` for every character (`principal`, `supporting`, `mob` — all need `--prompt`).
+   - `prepare-references` for every `principal` (once per costume `--variant` -> auto-generates 6 sliced roles), every `supporting` (1 `full_body`), plus `--role style`, `--role prop`, and per-section `--role background_anchor`.
+   - `upsert-section` binding `--cast-variants "<cast>=<variant>"`, `--bg-anchors "establishing=<bgSlotId>"` (**key must be `establishing`**), `--props`, and `--style-slot`.
+4. **Per-Page Staging, Generation, SFX & Balloons (Phases 3–6)**
+   - `match-layouts --file <demands.json> --previous <last> --recent <newestFirstCsv>` -> map `beats[i]` strictly to `orderedPanels[i].panelId` (RTL XY-cut order). Prefer a non-repeating preset from `selected`.
+   - `create-page --project <id> --id <pageId> --number <n> --section <secId> --preset <layoutId>`
+   - Track `--expected-version` (`outcome.page.version`) across:
+     - `update-panel` (`--shot-scale`, `--bg-mode`, `--view-tag`; remember `closeup` allows **at most 1 pawn** for `actor=agent`).
+     - `set-protrusion` (`--edges top[,right,...] --margin 0.06 --halo 0.008`) on climax beats.
+     - `upsert-pawn` using `--panel-bbox <rx1,ry1,rx2,ry2>`. For `allowBreakout` pawns on `protrusion` panels, extend the breakout edge outside `0..1` (e.g. `ry1=-0.18` for `"top"`, `rx2=1.08` for `"right"`) so the figure visibly pops over the frame with a white knockout halo.
+   - `generate-panel` on every panel in the page, accumulating `detectedFaceAvoidZones`.
+   - **SFX BEFORE Balloons**: `get-page` for latest `version`, run `upsert-sfx --panel-center ...` + `render-sfx --stage draft|clean`, then `get-page` again and run `auto-balloons --file <balloons.json>` (passing `avoidZones`, `panelId`, `balloonStyle`, `shape`, `writingMode`). Because SFX are already on the page, `auto-balloons` automatically routes around them.
+   - Verify `outcome.unplacedBalloonIds` is `[]` (if non-empty, retry with smaller `fontSize`: `0.0185` -> `0.016` -> `0.014`).
+5. **Visual QA & Deliverables Export (Phase 7)**
+   - Export `render-preview` (includes blue `#1..#N` panel badges and amber `1..M` balloon order badges), clean `export-png` (plus optional `--tone halftone`), `export-psd --dpi 350|600`, `export-pdf`, `export-dialogue --format txt|json`, and `export-zip`.
+   - Verify exported 5-layer PSDs via `photocraft-cli.exe info --compact` (`Texts`, `Balloons`, `SFX_and_Figures`, `Panel_Frames`, `Panels`, `Paper`, `warnings: []`) and `photocraft-cli.exe convert --no-gpu`.
+   - Perform visual inspection (or delegate Visual QA to subagents) on rendered PNGs, PSD converts, and `dialogue.txt` to catch any remaining layout or lettering issues.

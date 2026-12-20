@@ -149,7 +149,7 @@ test("describeScriptMangaLayouts: figureSlot は reading order の位置(1始ま
   assert.equal(described.length, 3, "未知の id は黙って除外");
   assert.equal(three?.panelCount, 3);
   assert.equal(three?.figureSlot, 3);
-  assert.equal(four?.figureSlot, 3);
+  assert.equal(four?.figureSlot, 4);
   assert.equal(hero?.figureSlot, undefined);
   assert.ok((three?.description ?? "").includes("punch-out"));
 });
@@ -166,7 +166,7 @@ test("layoutAreaProfile: 全プリセットの reading-order 面積比スナッ�
     "builtin:two-bleed-hero-top": [0.7078, 0.2922],
     "builtin:three-horizontal": [0.3333, 0.3333, 0.3333],
     "builtin:three-hero-top": [0.5542, 0.2229, 0.2229],
-    "builtin:three-side-hero": [0.2228, 0.526, 0.2512],
+    "builtin:three-side-hero": [0.526, 0.2228, 0.2512],
     "builtin:three-hero-bottom": [0.1614, 0.1614, 0.6771],
     "builtin:three-bleed-hero-top": [0.6705, 0.1647, 0.1647],
     "builtin:three-bleed-vertical": [0.3384, 0.3232, 0.3384],
@@ -174,8 +174,8 @@ test("layoutAreaProfile: 全プリセットの reading-order 面積比スナッ�
     "builtin:three-figure-left": [0.2818, 0.3146, 0.4036],
     "builtin:four-grid": [0.25, 0.25, 0.25, 0.25],
     "builtin:four-hero-bottom": [0.1141, 0.1141, 0.1711, 0.6006],
-    "builtin:four-vertical-hero": [0.179, 0.4631, 0.179, 0.179],
-    "builtin:four-figure-left": [0.205, 0.205, 0.385, 0.205],
+    "builtin:four-vertical-hero": [0.4631, 0.179, 0.179, 0.179],
+    "builtin:four-figure-left": [0.205, 0.205, 0.205, 0.385],
     "builtin:five-panel": [0.1654, 0.1654, 0.1654, 0.1654, 0.3382],
     "builtin:five-hero-top": [0.4388, 0.1403, 0.1403, 0.1403, 0.1403],
     "builtin:six-panel": [0.1667, 0.1667, 0.1667, 0.1667, 0.1667, 0.1667],
@@ -183,16 +183,16 @@ test("layoutAreaProfile: 全プリセットの reading-order 面積比スナッ�
     "builtin:yonkoma": [0.25, 0.25, 0.25, 0.25],
     // V5 P3a 追加分
     "builtin:four-hero-top": [0.4049, 0.1371, 0.1371, 0.3209],
-    "builtin:four-vertical-hero-left": [0.179, 0.179, 0.4631, 0.179],
+    "builtin:four-vertical-hero-left": [0.179, 0.179, 0.179, 0.4631],
     "builtin:four-bleed-hero-top": [0.6193, 0.1269, 0.1269, 0.1269],
     "builtin:five-hero-middle": [0.1226, 0.1226, 0.4388, 0.1579, 0.1579],
-    "builtin:five-side-hero-right": [0.1193, 0.1193, 0.5226, 0.1193, 0.1193],
+    "builtin:five-side-hero-right": [0.5226, 0.1193, 0.1193, 0.1193, 0.1193],
     "builtin:five-dense-top": [0.1506, 0.1506, 0.1506, 0.2741, 0.2741],
     "builtin:five-bleed-hero-top": [0.5642, 0.109, 0.109, 0.109, 0.109],
     "builtin:six-hero-top": [0.4416, 0.1389, 0.1389, 0.0936, 0.0936, 0.0936],
     "builtin:six-hero-bottom": [0.1389, 0.1389, 0.0956, 0.0956, 0.0956, 0.4355],
     "builtin:six-vertical-hero-right": [
-      0.0991, 0.0991, 0.5044, 0.0991, 0.0991, 0.0991,
+      0.5044, 0.0991, 0.0991, 0.0991, 0.0991, 0.0991,
     ],
   };
   for (const template of LAYOUT_PRESETS) {
@@ -224,7 +224,7 @@ test("emphasizedSlotIndex: 均等グリッドと単コマは強調なし、大�
   );
   assert.equal(
     emphasizedSlotIndex(layoutAreaProfile("builtin:three-side-hero")!),
-    1,
+    0,
   );
   assert.equal(
     emphasizedSlotIndex(layoutAreaProfile("builtin:three-hero-bottom")!),

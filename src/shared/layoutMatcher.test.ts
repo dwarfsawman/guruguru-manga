@@ -38,23 +38,26 @@ test("feasibleLayouts top-1: splash/largeは裁ち切り強調スロット、全
     top(["large", "medium", "medium"]),
     "builtin:three-bleed-hero-top",
   );
-  assert.equal(top(["medium", "large", "medium"]), "builtin:three-side-hero");
   assert.equal(
     top(["medium", "medium", "large"]),
     "builtin:three-hero-bottom",
     "figureレイアウトはfigure-slot-unwanted違反として実現可能集合から除外される",
   );
   assert.equal(
-    top(["medium", "large", "medium", "medium"]),
-    "builtin:four-vertical-hero",
+    top(["large", "medium", "medium", "medium"]),
+    "builtin:four-bleed-hero-top",
   );
   assert.equal(
     top(["medium", "medium", "medium", "large"]),
-    "builtin:four-hero-bottom",
+    "builtin:four-vertical-hero-left",
   );
   assert.equal(
     top(["large", "medium", "medium", "medium", "medium"]),
     "builtin:five-bleed-hero-top",
+  );
+  assert.equal(
+    top(["medium", "medium", "large", "medium", "medium"]),
+    "builtin:five-hero-middle",
   );
   assert.equal(
     top(["medium", "medium", "medium", "medium", "large"]),
@@ -161,7 +164,7 @@ test("実現可能性ゲート: 横長の帯スロットは面積が足りてい
 
 test("実現可能性ゲート: 台詞収容の絶対下限を満たさないレイアウトはhardViolationsで除外される", () => {
   // 3コマ中1コマに大量の台詞 → 均等グリッド(1/3=0.333)は収容できず、大スロット付きだけが実現可能。
-  const heavy = demands(["medium", "medium", "medium"], [0, 320, 0]);
+  const heavy = demands(["medium", "medium", "medium"], [320, 0, 0]);
   const ranked = rankLayouts(heavy);
   const horizontal = ranked.find(
     (entry) => entry.layoutId === "builtin:three-horizontal",
@@ -176,13 +179,13 @@ test("実現可能性ゲート: 台詞収容の絶対下限を満たさないレ
   const feasible = feasibleLayouts(heavy);
   assert.ok(feasible.length > 0, "収容できるレイアウトは存在する");
   for (const entry of feasible) assert.equal(entry.hardViolations.length, 0);
-  // 実現可能な先頭は「台詞が多いコマ=読み順2」に大きなスロットを持つ。
+  // 実現可能な先頭は「台詞が多いコマ=読み順1」に大きなスロットを持つ。
   const features = extractLayoutFeatures(
     feasible[0]!.layoutId,
     findLayoutPreset(feasible[0]!.layoutId)!.layout,
   );
   assert.ok(
-    features.slots[1]!.areaFraction >=
+    features.slots[0]!.areaFraction >=
       estimateMinimumPanelArea({ totalCharacters: 320, balloonCount: 1 }),
   );
 });

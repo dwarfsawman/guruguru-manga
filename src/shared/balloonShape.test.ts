@@ -5,6 +5,7 @@ import {
   balloonBumpCount,
   balloonContentMaxWidth,
   balloonSpikeCount,
+  balloonTailFillPath,
   balloonThoughtCircles,
   balloonUnionPath,
   ellipseBoundaryPoint,
@@ -263,4 +264,21 @@ test("renderBalloonSvg: thought は本体 path + circle 列になる", () => {
   );
   assert.equal((svg.match(/<path/g) ?? []).length, 1);
   assert.ok(svg.includes("<circle"));
+});
+
+test("balloonTailFillPath: thought 以外の全形状でローカル座標の閉パスを返し NaN を含まない", () => {
+  for (const shape of SHAPES) {
+    const d = balloonTailFillPath(shape, SIZE, TAIL);
+    if (shape === "thought") {
+      assert.equal(d, "");
+      continue;
+    }
+    assert.ok(d.startsWith("M "), `${shape}: starts with M`);
+    assert.ok(d.trim().endsWith("Z"), `${shape}: closed`);
+    assert.ok(!d.includes("NaN"), `${shape}: no NaN`);
+    assert.ok(
+      d.includes(`L ${TAIL.tip.x} ${TAIL.tip.y}`),
+      `${shape}: includes local tip`,
+    );
+  }
 });

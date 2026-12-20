@@ -22,6 +22,8 @@ export interface CompositorPreviewManifest {
   heightPx: number;
   spec: SpecPageV04;
   slotImages: Record<string, string>;
+  overlaySvg?: string;
+  drawWireframe?: boolean;
 }
 
 export interface RenderPreviewOptions {
@@ -30,6 +32,10 @@ export interface RenderPreviewOptions {
   compositorBinPath?: string | null;
   /** `panel.slotId` -> アクティブ `Revision.imagePath` の解決マップ。 */
   slotImages?: Record<string, string>;
+  /** 吹き出し＋fontkit文字パス＋ドラフト擬音＋パネル番号の合成オーバーレイ SVG。 */
+  overlaySvg?: string;
+  /** ポーン枠・ピン・ぶち抜き点線などの空間ワイヤーフレームを描画するか（既定 true）。 */
+  drawWireframe?: boolean;
 }
 
 function facingUnitVector(facing: BodyFacing8): [number, number] {
@@ -326,6 +332,10 @@ export async function renderSpecPagePreviewPng(
         heightPx,
         spec,
         slotImages: options.slotImages ?? {},
+        ...(options.overlaySvg ? { overlaySvg: options.overlaySvg } : {}),
+        ...(options.drawWireframe !== undefined
+          ? { drawWireframe: options.drawWireframe }
+          : {}),
       };
       await Bun.write(manifestPath, JSON.stringify(manifest));
       const proc = Bun.spawn(

@@ -252,6 +252,7 @@ export class MangaStore {
     if (this.dbPath !== ":memory:") {
       this.db.run("PRAGMA journal_mode = WAL;");
     }
+    this.db.run("PRAGMA busy_timeout = 5000;");
     this.db.run("PRAGMA foreign_keys = ON;");
     this.migrate();
   }
@@ -352,6 +353,19 @@ export class MangaStore {
         value_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS decision_comparisons (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        slot_id TEXT,
+        task_kind TEXT NOT NULL,
+        primary_model TEXT NOT NULL,
+        secondary_model TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_decision_comparisons_project
+        ON decision_comparisons(project_id, created_at);
     `);
   }
 
@@ -359,10 +373,10 @@ export class MangaStore {
     this.db.close();
   }
 
-  /** `db.transaction` で複数の更新を原子的に実行する。 */
+  /** `BEGIN IMMEDIATE` トランザクションで複数の更新を原子的に実行する（TOCTOU 防止）。 */
   transaction<T>(fn: () => T): T {
     const wrapped = this.db.transaction(fn);
-    return wrapped();
+    return wrapped.immediate();
   }
 
   createFontCacheStore(settingKey = "fontsCacheV1"): FontCacheStore {
@@ -779,5 +793,97 @@ export class MangaStore {
         entry.diffPatch,
         entry.createdAt,
       );
+  }
+
+  insertDecisionComparison(record: {
+    id?: string;
+    projectId: string;
+    slotId?: string | null;
+    taskKind: string;
+    primaryModel: string;
+    secondaryModel: string;
+    result: unknown;
+    createdAt?: string;
+  }): {
+    id: string;
+    projectId: string;
+    slotId: string | null;
+    taskKind: string;
+    primaryModel: string;
+    secondaryModel: string;
+    result: unknown;
+    createdAt: string;
+  } {
+    const id = record.id ?? createEntityId("dcmp");
+    const createdAt = record.createdAt ?? new Date().toISOString();
+    const slotId = record.slotId ?? null;
+    this.db
+      .query(
+        `INSERT INTO decision_comparisons (
+           id, project_id, slot_id, task_kind, primary_model, secondary_model, result_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        record.projectId,
+        slotId,
+        record.taskKind,
+        record.primaryModel,
+        record.secondaryModel,
+        JSON.stringify(record.result),
+        createdAt,
+      );
+    return {
+      id,
+      projectId: record.projectId,
+      slotId,
+      taskKind: record.taskKind,
+      primaryModel: record.primaryModel,
+      secondaryModel: record.secondaryModel,
+      result: record.result,
+      createdAt,
+    };
+  }
+
+  listDecisionComparisons(
+    projectId: string,
+    limit = 100,
+  ): Array<{
+    id: string;
+    projectId: string;
+    slotId: string | null;
+    taskKind: string;
+    primaryModel: string;
+    secondaryModel: string;
+    result: unknown;
+    createdAt: string;
+  }> {
+    const rows = this.db
+      .query<
+        {
+          id: string;
+          project_id: string;
+          slot_id: string | null;
+          task_kind: string;
+          primary_model: string;
+          secondary_model: string;
+          result_json: string;
+          created_at: string;
+        },
+        [string, number]
+      >(
+        "SELECT * FROM decision_comparisons WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      )
+      .all(projectId, limit);
+    return rows.map((row) => ({
+      id: row.id,
+      projectId: row.project_id,
+      slotId: row.slot_id,
+      taskKind: row.task_kind,
+      primaryModel: row.primary_model,
+      secondaryModel: row.secondary_model,
+      result: JSON.parse(row.result_json),
+      createdAt: row.created_at,
+    }));
   }
 }

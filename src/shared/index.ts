@@ -2,6 +2,7 @@ export * from "./balloonShape";
 export * from "./balloonTailAim";
 export * from "./commands";
 export * from "./dialogueAutoLayout";
+export * from "./dialogueExport";
 export * from "./domain";
 export * from "./fountain";
 export * from "./htmlEscape";

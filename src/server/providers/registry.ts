@@ -1,6 +1,11 @@
 /**
  * プロバイダレジストリおよび ADR-007 `--compare` 並列判定ヘルパ。
  */
+import { ComfyImageProvider } from "./comfyProvider";
+import {
+  GeminiDecisionProvider,
+  JevDecisionProvider,
+} from "./decisionProviders";
 import { createFakeDecisionProvider, fakeImageProvider } from "./fakeProvider";
 import type {
   DecisionAnswer,
@@ -14,11 +19,14 @@ import type {
 
 const imageProviders = new Map<string, ImageGenerationProvider>([
   [fakeImageProvider.id, fakeImageProvider],
+  ["comfy", new ComfyImageProvider()],
 ]);
 
 const decisionProviders = new Map<string, DecisionProvider>([
   ["fake:gemini-decision-2", createFakeDecisionProvider("gemini-decision-2")],
   ["fake:jev-1.16.0", createFakeDecisionProvider("jev-1.16.0")],
+  ["gemini-decision-2", new GeminiDecisionProvider()],
+  ["jev-1.16.0", new JevDecisionProvider()],
 ]);
 
 export function registerImageProvider(provider: ImageGenerationProvider): void {
@@ -46,6 +54,25 @@ export function getDecisionProvider(key: string): DecisionProvider {
     throw new Error(`Unknown DecisionProvider "${key}"`);
   }
   return provider;
+}
+
+/**
+ * モデル ID (`gemini-decision-2` / `jev-1.16.0`) に対し、
+ * API キー設定状況または明示 `useFake` フラグに従って適切なプロバイダを解決する。
+ */
+export function resolveDecisionProvider(
+  model: DecisionModelId = "gemini-decision-2",
+  useFake = false,
+): DecisionProvider {
+  if (useFake) {
+    const fakeKey = `fake:${model}`;
+    return decisionProviders.get(fakeKey) ?? createFakeDecisionProvider(model);
+  }
+  const exact = decisionProviders.get(model);
+  if (exact) return exact;
+  return (
+    decisionProviders.get(`fake:${model}`) ?? createFakeDecisionProvider(model)
+  );
 }
 
 function scalarValueOf(answer: DecisionAnswer | undefined): number | null {

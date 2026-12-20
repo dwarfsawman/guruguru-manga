@@ -2,31 +2,34 @@
 
 ## ADR-001: 漫画特化新リポジトリのクリーンスタートと汎用 `Round` 概念の廃止
 
-- **Status**: Accepted (2026-12-19)
-- **Context**: 既存の `dwarfsawman/guruguru` は単枚イラスト・CG集の反復生成基盤（`Round` / `IterationTree`）の上に漫画機能を積層した構造であり、`Round <-> Panel` 間の変換グルー層（`panelAssignments.ts`, `scriptMangaMaterialize.ts` 等）や、人間向けのブラウザ内ペイント・WASM推論コード（`websam/`, `pose/`, `pasteObject` 等）が約350KB以上混在している。後方互換性が不要な単一ユーザー環境において、エージェント主導の漫画制作と外部ペイントソフト（CLIP STUDIO PAINT / Photoshop）での最終仕上げに最適化したスリムな構造へ再編したい。
+- **Status**: Accepted (2026-12-19 改訂)
+- **Context**: 既存の `dwarfsawman/guruguru` は単枚イラスト・CG集の反復生成基盤（`Round` / `IterationTree`）の上に漫画機能を積層した構造であり、`Round <-> Panel` 間の変換グルー層（`panelAssignments.ts`, `scriptMangaMaterialize.ts` 等）や、人間向けのブラウザ内ペイント・WASM推論コード（`websam/`, `pose/`, `pasteObject` 等）が約350KB以上混在している。後方互換性が不要な単一ユーザー環境において、エージェント主導の漫画制作と外部画像エディタ（PhotoCraft / 標準PSD互換ツール）での最終仕上げに最適化したスリムな構造へ再編したい。
 - **Decision**:
   - `guruguru` をフォークして削るのではなく、Bun 1.5 ベースの**漫画特化・新規リポジトリ**を立ち上げる。
   - 旧リポジトリからは、DOMや `Round` に依存しない純粋ロジック（`fountain.ts`, `dialogueAutoLayout.ts`, `balloonShape.ts`, `layoutPresets.ts`, `panelShapeEdit.ts`, `nameLayoutEdit.ts`, `fonts.ts`, および `providers/` の抽象契約）のみを選別移植する。
   - 汎用 `Round` と独立した `IterationTree` / `Gallery` 画面は廃止し、生成単位を **Slot（本編用の `PanelSlot` と事前準備用の `ReferenceSlot`）** に統一する。
   - 各 Slot の内部にのみ軽量な親子履歴 **`Revision`**（`id`, `slotId`, `parentId`, `kind: 'txt2img' | 'inpaint' | 'cutout'`, `imagePath`, `maskPath`, `auditScore`, `isActive`）を持たせ、Inpaint 失敗時のロールバックと候補比較を担保する。
   - ブラウザ側の `WebSAM`、`CIGPose`、`Paint`、`Mosaic`、`PasteObject` は廃止し、GUIは「空間レイアウト編集（コマ変形・吹き出し・ポーン配置）」「候補検品・エージェントへの指示出し」「`SAM3` 自動抽出外れを救済する軽量マスクブラシ（`maskCanvas`）」に限定する。
-- **Consequences**: データ変換の二重管理とブラウザWASM保守コストが解消される一方、ピクセル単位の直接加筆や色調補正はエクスポート後のPSD上で行う運用に一本化される。
+- **Consequences**: データ変換の二重管理とブラウザWASM保守コストが解消される一方、ピクセル単位の直接加筆や色調補正はエクスポート後のPSD（PhotoCraft等）上で行う運用に一本化される。
 
 ---
 
-## ADR-002: Bun 1.5 純正基盤への統合と `native/manga-compositor`（Rust CLI）の責務分離
+## ADR-002: Bun 1.5 純正基盤への統合と `native/manga-compositor`（Rust CLI）の責務分離・検証方針
 
-- **Status**: Accepted (2026-12-19)
-- **Context**: 旧リポジトリでは当時のランタイム制限を補うため、ZIP処理用の `native/guruzip-archive`（Rust）や独自ビルド・ホットリロード・チェック用スクリプト群（`scripts/dev-hot.mjs`, `build.mjs`, `check.mjs`）を抱えていた。Bun 1.5 のリリースによりインフラ層の純正化が可能になった一方、印刷解像度（350〜600dpi）の多層PSD構築やモルフォロジー膨張演算はランタイム標準外である。
+- **Status**: Accepted (2026-12-19 改訂)
+- **Context**: 旧リポジトリでは当時のランタイム制限を補うため、ZIP処理用の `native/guruzip-archive`（Rust）や独自ビルド・ホットリロード・チェック用スクリプト群（`scripts/dev-hot.mjs`, `build.mjs`, `check.mjs`）を抱えていた。Bun 1.5 のリリースによりインフラ層の純正化が可能になった一方、印刷解像度（350〜600dpi）の多層PSD構築やモルフォロジー膨張演算はランタイム標準外であり、かつ純Rust製の PhotoCraft エコシステムとの親和性を活かせる領域である。また、ネイティブ側のピクセル演算・バイナリ生成は境界バグが潜みやすいため自動検証が不可欠となる。
 - **Decision**:
   - **インフラ・ツールチェインの Bun 1.5 純正化**:
     - プロジェクトアーカイブのZIP生成・展開は `new Bun.Archive(files, { format: "zip" })` に移行し、`guruzip-archive` を廃止する（外部ZIP展開時のパストラバーサル拒否・サイズ上限検証はTS側で実装する）。
     - 開発・配信サーバーは `Bun.serve({ routes })`（開発時は明示的に `development: true` を付与）、静的解析・整形は内蔵の `bun check`・`bun lint`・`bun fmt` に統一し、独自ビルドスクリプト群を廃止する。
     - サムネイルや監査用縮小画像の生成には `Bun.Image`、脚本改稿や仕様JSONの構造差分記録には `Bun.diff`、エージェント用CLIの単一実行ファイル化には `bun compile --trim`（設定・外部アセットパスはバイナリ外から明示注入）を使用する。
   - **漫画特化ネイティブ処理の局所 Rust CLI 化**:
-    - `native/manga-compositor` として単一の Rust CLI バイナリを新設し、① SVG/文字パスの高解像度ラスタライズ（`resvg` / `tiny-skia` 等）、② 部分ぶち抜き・白フチ用のマスク積集合・膨張（Dilate）演算、③ エージェント確認用プレビューPNG合成、④ レイヤー分けPSDバイナリ生成（および白黒トーン後処理オプション）のみを担当させる。
+    - `native/manga-compositor` として単一の Rust CLI バイナリを新設し、① SVG/文字パスの高解像度ラスタライズ（`resvg` / `tiny-skia` 等）、② 部分ぶち抜き・白フチ用のマスク積集合・膨張（Dilate）演算、③ エージェント確認用プレビューPNG合成、④ PhotoCraft / 標準PSD互換のレイヤー分けPSDバイナリ生成（および白黒トーン後処理オプション）のみを担当させる。
     - `bun:ffi` によるインプロセス結合は避け、JSONマニフェスト＋一時ファイルパスを介したサブプロセス呼び出しでJSヒープ圧迫とクラッシュ伝播を防ぐ。
-- **Consequences**: 日常のコード修正・テストは Bun 1.5 単体で高速に完結しつつ、数百MB規模の高解像度原稿書き出し時もサーバー本体のメモリ消費を低く抑えられる（開発環境には `cargo` ツールチェインのみ引き続き必要となる）。
+  - **Rust ネイティブ層の自動テスト規約**:
+    - `proptest` を導入し、マスク積集合および膨張（Dilate）演算に対して任意の画像寸法（奇数幅・極小サイズ・キャンバス端0px境界接触を含む）でのパニック非発生と幾何学的不変条件（`元マスク ⊆ 膨張マスク`、`積集合 ⊆ 各入力マスク`、`radius = 0` での一致）を検証する。
+    - PSD生成の検証では、書き出し実装とは独立した Rust 製 PSD パーサ（`psd` クレート等）での読み戻しテストに加え、PhotoCraft のヘッドレス CLI（`photocraft-cli`）による読み込み・ラスタライズ整合チェックを自動テストに組み込む。
+- **Consequences**: 日常のコード修正・テストは Bun 1.5 単体で高速に完結しつつ、高解像度原稿書き出し時のメモリ肥大化とPSDバイナリ破損リスクをCIレベルで抑えられる。
 
 ---
 
@@ -46,13 +49,14 @@
 
 ## ADR-004: SPEC v0.4 単一空間正本・2Dステージ・ポーン・サーバー集約 Command API
 
-- **Status**: Accepted (2026-12-19)
-- **Context**: 旧リポジトリでは `MangaPlanV2`、`db.ts` のページ表現、`.guruguru-layout.json5`（SPEC v0.3）の3層が並存していた。また、人間が関節座標を直接編集する2DボーンUIは操作負荷が高く、LLMによる2D関節数値生成もパース破綻を招きやすかった。
+- **Status**: Accepted (2026-12-19 改訂)
+- **Context**: 旧リポジトリでは `MangaPlanV2`、`db.ts` のページ表現、`.guruguru-layout.json5`（SPEC v0.3）の3層が並存していた。また、人間が関節座標を直接編集する2DボーンUIは操作負荷が高く、LLMによる2D関節数値生成もパース破綻を招きやすかった。さらに人間（GUI）とエージェント（CLI）が同じページに対して非同期で更新コマンドを送るため、楽観ロックの原子性を保証する必要がある。
 - **Decision**:
   - **SPEC v0.4 標準JSONへの一本化**: ページ空間レイアウトの正本を `src/shared/` のスキーマ（Zod / TypeBox）で定義した **SPEC v0.4 標準JSON** に統一する（外部テンプレート読込時のみ `Bun.JSON5.parse` を許容し、内部保存・出力はすべて標準JSONとする）。SPEC v0.3 の等方座標系（`page-width = 1`）・多角形コマ・断ち切り仕様を継承したうえで、新たに2Dステージ・ポーン配列 `subjects`、指示ピン `feedbackPins`、部分ぶち抜き定義 `protrusion` を正式フィールドとして組み込む。
   - **2Dステージ・ポーン（空間・演技指示ギズモ）**: 2D関節や3D素体エディタは持たず、コマ上のキャラクター配置を **「正規化BBox ＋ 8方向の体の向きダイヤル ＋ 自然言語のダメ出しピン」** で表現する（将来の拡張用に任意のカメラ仰角フィールドのみスキーマ上予約する）。ポーンの大幅な位置・サイズ変更は新規 `txt2img` 再生成へ、位置固定のまま打たれた部位ダメ出しピンは `SAM3` 局所 `inpaint` へとルーティングする。
   - **ハイブリッド `bun:sqlite` と共通 Command API**: `bun:sqlite` では `projects`, `story_sections`, `slots`, `revisions`, `command_log` をRDBテーブルとし、ページ空間データは楽観ロック `version` 列つきの `pages.spec_json` に格納する。人間のGUI操作（多角形コマ頂点移動・斜め分割・ガタースライド・ポーン移動）のドロップ確定時も、外部エージェントの AOT CLI 操作時も、すべて `Bun.serve` 上の同一 **Command API**（`expectedVersion` と幾何・RTL読み順バリデーション付き）を経由させ、ファイルやDBの直接書き換えを禁止する。エージェントが空間配置を目視確認できるよう、`manga-compositor` を呼んで軽量PNGを返す `render-preview` コマンドを標準提供する。
-- **Consequences**: 人間による自由な多角形コマ変形とエージェントのCLI操作が変換ロスなく同じJSON正本上で同期し、非破壊トリミング枠として生成済み原画とも整合する。
+  - **Command API の同時実行・楽観ロック結合テスト**: UI側のHSM単体テストとは独立して、同一 `expectedVersion` を持つ複数のコマンド（GUIドロップ保存とCLI更新の衝突想定）を `Promise.all` 等で同時にサーバーへ投入する並行競合テストを `bun test` に必須化する。非同期境界をまたぐ TOCTOU（Time-of-Check to Time-of-Use）を防ぎ、単一トランザクション／条件付き `UPDATE ... WHERE id = ? AND version = ?` によって1件のみが `200 OK`（`version + 1`）となり他方が最新状態つきの `409 Conflict` を返すこと、および幾何バリデーション失敗時に `pages.spec_json`・`command_log`・SSE配信が完全ロールバックされることを検証する。
+- **Consequences**: 人間による自由な多角形コマ変形とエージェントのCLI操作が変換ロスおよび上書き消失リスクなく同じJSON正本上で同期し、非破壊トリミング枠として生成済み原画とも整合する。
 
 ---
 
@@ -99,28 +103,29 @@
 
 ---
 
-## ADR-008: 部分ぶち抜き合成・2段階透過擬音・クリスタ互換5層PSDエクスポート仕様
+## ADR-008: 部分ぶち抜き合成・2段階透過擬音・PhotoCraft対応5層標準PSDエクスポート仕様
 
-- **Status**: Accepted (2026-12-19)
-- **Context**: 旧 `.pptx` / `.ora` 出力は実制作で使われておらず保守コストのみが残っていた。最終仕上げに使う CLIP STUDIO PAINT では「外部PSD読込時にテキストレイヤーがラスタライズされる」「通過フォルダにクリッピングマスクを掛けられない」という仕様があり、さらに `ag-psd` 等のJSライブラリには縦書きテキスト書き出し時の破損リスクがある。
+- **Status**: Accepted (2026-12-19 改訂)
+- **Context**: 旧 `.pptx` / `.ora` 出力は実制作で使われておらず保守コストのみが残っていた。また、CLIP STUDIO PAINT（クリスタ）は利用しないため独自仕様（`.clip` 直接出力やクリスタ固有のフォルダ制限・ストーリーエディター用整形）への配慮は不要であり、最終編集ターゲットは純Rust製のオープンソース画像エディタ **PhotoCraft**（標準 `.psd` ネイティブ対応・ヘッドレスCLI搭載）に集中できる。一方で、PhotoCraft アルファ版における Windows 日本語 IME 直接入力の制限や、PSD `EngineData` 縦書きテキストの複雑なフォント依存を避ける設計が望ましい。
 - **Decision**:
-  - **出力形式の集約**: `.pptx` と `.ora` を廃止し、閲覧・共有用は `.pdf` / `.png`、編集用は `native/manga-compositor`（Rust）が出力する **レイヤー分け `.psd`（350dpi / 600dpi 選択式）＋ 読み順セリフ一覧 `.txt`** に集中する（将来的な `.clip` 直接出力は `manga-compositor` の拡張サブコマンド候補として分離しておく）。
+  - **出力形式の集約（PhotoCraft / 標準PSD特化）**: `.pptx` と `.ora` を廃止し、クリスタ固有対応および将来の `.clip` 出力候補もスコープから除外する。閲覧・共有用は `.pdf` / `.png`、編集用は `native/manga-compositor`（Rust）が出力する **PhotoCraft 互換の標準レイヤー分け `.psd`（350dpi / 600dpi 選択式）＋ 読み順セリフデータ（`.txt` / `.json`）** に集中する。
   - **部分ぶち抜き（`protrusion`）の非破壊合成**: `protrusion.allowedEdges` が指定されたコマは `overscanMargin` 分だけ広げた拡張キャンバスで画像生成する。複数人コマでは `sam3_detect`（`allowBreakout: true` のポーン拡張領域）と `birefnet_cutout` のマスク積集合をとり、さらに「許可された辺の枠外拡張帯」との積集合だけを上層前景として切り出すことで、下辺等の通常クリップを維持したまま拳や頭部だけを枠外へ突出させる。
   - **擬音（SFX）の2段階生成**: ネーム・プレビュー段階ではGPUを使わず `fontkit` 文字パス＋Rust白フチ加工で即時配置し、清書指定時のみプレーン文字画像をガイドにした `FLUX 3 Klein` 変形＋Rustアルファ抽出・白フチ付与で透過RGBAレイヤー化する。
-  - **クリスタ／Photoshop両対応の5層PSD構造（上→下）**:
-    1. `Texts`: `fontkit` でルビごと高解像度ラスタライズした個別セリフ画像レイヤー（クリスタEXのストーリーエディター等へ貼り替えやすいセリフ `.txt` を別添）。
+  - **PhotoCraft 互換の非破壊5層PSD構造（上→下）**:
+    1. `Texts`: PhotoCraft 上での日本語縦書き入力・ルビ崩れを回避するため、`fontkit` でルビ・縦中横ごと高解像度ラスタライズした個別セリフ画像レイヤーとして出力する（セリフ修正は原則ビューワーまたはCLI側で行って再出力し、参照用にプレーンなセリフ一覧ファイルを別添する）。
     2. `Balloons`: 吹き出しごとの白塗り＋枠線＋しっぽ独立レイヤー。
     3. `SFX_and_Figures`: 透過RGBA擬音、全身立ち絵（`role: 'figure'`）、および部分ぶち抜き突出パーツ。
     4. `Panel_Frames`: コマフォルダから独立させた枠線レイヤー。ぶち抜き交差部の白フチ抜き（`frameKnockoutHalo` の膨張領域）はピクセル消去ではなく**枠線レイヤーへのレイヤーマスク（＋白フチ層）**として非破壊適用する。
-    5. `Panels` ＋ `Paper`: 通過モードではなく**合成モード「通常」の各コマフォルダ自体に多角形コマ形状のレイヤーマスク**を付与し、内部にはトリミング前のフル原画を格納する。
-- **Consequences**: クリスタとPhotoshopの双方で文字崩れやマスク外れを起こさず開くことができ、仕上げ時にマスク連結を外すだけでコマ内原画のスライド再調整やぶち抜き枠線の微修正を非破壊で行える。
+    5. `Panels` ＋ `Paper`: 各コマのレイヤーグループ自体に多角形コマ形状のレイヤーマスクを付与し、内部にはオーバースキャン余白込みのフル原画を格納する。
+  - **ヘッドレスラウンドトリップ検証**: 生成した `.psd` は独立した Rust `psd` パーサクレートでグループ階層・マスク寸法・チャンネル整合性を検証するとともに、`photocraft-cli` で実際にヘッドレス読込・プレビュー書き出しを行い、手動目視に頼らずCI上で互換性を担保する。
+- **Consequences**: 非所有ソフト向けのワークアラウンドが不要になり、写植の組版精度を `fontkit` で維持したまま、PhotoCraft 上での非破壊トリミング調整・加筆から `photocraft-cli` による自動検証まで一貫した純Rust連携が可能になる。
 
 ---
 
-## 実装着手順序（依存グラフ順）
+## 推奨する実装着手順序（依存グラフ順）
 
-1. **Phase 1（新リポジトリ骨格と純粋コア移植）**: Bun 1.5 初期化、`src/shared/` への SPEC v0.4 スキーマ定義および旧リポジトリからの幾何・組版・Fountainパーサ移植、`fast-check` 導入。
-2. **Phase 2（DB・Command API・AOT CLI）**: ハイブリッド `bun:sqlite`（`pages.spec_json` ＋ `slots` / `revisions`）、楽観ロック付き Command API、`Bun.Archive` ZIP保存、`bun compile --trim` によるエージェントCLI構築。
-3. **Phase 3（ビューワーUIと `native/manga-compositor` 先行構築）**: Passive View ＋ CoR ＋ Root HSM Mediator による空間ビューワー（多角形コマ編集・2Dポーン・軽量マスクブラシ）と、Rust 側のプレビュー合成・5層PSD出力の開通（ここまでを `fakeProvider` でGPUなし検証）。
+1. **Phase 1（新リポジトリ骨格と純粋コア移植）［完了］**: Bun 1.5 初期化、`src/shared/` への SPEC v0.4 スキーマ定義および旧リポジトリからの幾何・組版・Fountainパーサ移植、`fast-check` 導入。
+2. **Phase 2（DB・Command API・AOT CLI）［完了＋並行競合テスト追補］**: ハイブリッド `bun:sqlite`（`pages.spec_json` ＋ `slots` / `revisions`）、楽観ロック付き Command API、`Bun.Archive` ZIP保存、`bun compile --trim` によるエージェントCLI構築。**※Phase 3本格実装前に、同一 `expectedVersion` 並行リクエスト（GUI×CLI競合）の単一トランザクション原子性・`409 Conflict`・失敗時ロールバックの結合テストを追補する。**
+3. **Phase 3（ビューワーUIと `native/manga-compositor` 先行構築）**: Passive View ＋ CoR ＋ Root HSM Mediator による空間ビューワー（多角形コマ編集・2Dポーン・軽量マスクブラシ）と、Rust 側のプレビュー合成・PhotoCraft対応5層標準PSD出力の開通（ここまでを `fakeProvider` でGPUなし検証）。**完了条件として Rust `proptest` によるマスク積集合・膨張不変条件テストと、独立 `psd` クレートおよび `photocraft-cli` によるPSD読み戻し構造整合テストを含める。**
 4. **Phase 4（ComfyUI 固定4グラフと一貫性メモリ接続）**: `FLUX 3 Klein INT8`・`SAM3`・`BiRefNet` の固定グラフ接続、キャストTier別ゲート（スライス三面図）、視点付き `Story Section Memory` コンパイラの実装。
 5. **Phase 5（プラガブル Decision 監査・自動修復・ぶち抜き／擬音仕上げ）**: `gemini-decision-2` / `jev-1.16.0` の `DecisionProvider`（`--compare` 対応）と `SAM3` 直結局所修復ループ、部分ぶち抜きマスク演算・清書SFXの統合。

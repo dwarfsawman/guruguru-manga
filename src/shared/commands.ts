@@ -15,12 +15,16 @@ import type {
   Revision,
   RevisionKind,
   Slot,
+  SlotStatus,
   StorySectionMemory,
 } from "./domain";
 import {
   FeedbackPinV04Schema,
+  PanelCropV04Schema,
   ProtrusionSpecV04Schema,
+  SpecBalloonV04Schema,
   SpecPageV04Schema,
+  SpecSfxV04Schema,
   StagePawnV04Schema,
   type SpecPageV04,
   type SpecPreflightDiagnostic,
@@ -61,6 +65,15 @@ export const RevisionKindSchema: z.ZodType<RevisionKind> = z.enum([
   "txt2img",
   "inpaint",
   "cutout",
+]);
+
+export const SlotStatusSchema: z.ZodType<SlotStatus> = z.enum([
+  "draft",
+  "ready",
+  "generating",
+  "auditing",
+  "awaiting_review",
+  "approved",
 ]);
 
 export const CreateProjectCommandSchema = z.object({
@@ -202,6 +215,21 @@ export const SetPanelProtrusionCommandSchema = z.object({
   protrusion: ProtrusionSpecV04Schema.nullable(),
 });
 
+export const UpdatePanelAttributesCommandSchema = z.object({
+  type: z.literal("update-panel-attributes"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  panelId: z.string().min(1),
+  backgroundMode: z.enum(["scene", "effect", "blank"]).optional(),
+  shotScale: z
+    .enum(["closeup", "medium", "wide", "establishing"])
+    .nullable()
+    .optional(),
+  viewTag: z.string().min(1).nullable().optional(),
+  crop: PanelCropV04Schema.nullable().optional(),
+});
+
 export const AutoLayoutBalloonsCommandSchema = z.object({
   type: z.literal("auto-layout-balloons"),
   projectId: z.string().min(1),
@@ -228,7 +256,28 @@ export const AutoLayoutBalloonsCommandSchema = z.object({
       semanticKind: z
         .enum(["dialogue", "monologue", "narration", "sfx"])
         .default("dialogue"),
+      balloonStyle: z
+        .enum([
+          "normal",
+          "thought",
+          "shout",
+          "telecom",
+          "machine",
+          "vo",
+          "caption",
+          "monitor",
+        ])
+        .optional(),
+      shape: SpecBalloonV04Schema.shape.shape.optional(),
+      writingMode: z
+        .enum(["vertical-rl", "horizontal-tb"])
+        .default("vertical-rl"),
+      fontSize: FiniteNum.min(0.012).max(0.2).optional(),
       preferredPanelId: z.string().min(1).nullable().optional(),
+      /** `preferredPanelId` のエイリアス（SpecBalloonV04 と統一）。両方指定時は `preferredPanelId` を優先。 */
+      panelId: z.string().min(1).nullable().optional(),
+      /** 任意の中心座標ヒント [x, y]（例: ページ左下「END OF EPISODE」配置）。 */
+      preferredCenter: PointPair.nullable().optional(),
     }),
   ),
 });
@@ -262,6 +311,29 @@ export const ActivateRevisionCommandSchema = z.object({
   revisionId: z.string().min(1),
 });
 
+export const UpsertSfxCommandSchema = z.object({
+  type: z.literal("upsert-sfx"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  sfx: SpecSfxV04Schema,
+});
+
+export const RemoveSfxCommandSchema = z.object({
+  type: z.literal("remove-sfx"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  sfxId: z.string().min(1),
+});
+
+export const UpdateSlotStatusCommandSchema = z.object({
+  type: z.literal("update-slot-status"),
+  projectId: z.string().min(1),
+  slotId: z.string().min(1),
+  status: SlotStatusSchema,
+});
+
 export const MangaCommandSchema = z.discriminatedUnion("type", [
   CreateProjectCommandSchema,
   UpdateScriptCommandSchema,
@@ -277,10 +349,14 @@ export const MangaCommandSchema = z.discriminatedUnion("type", [
   AddFeedbackPinCommandSchema,
   ResolveFeedbackPinCommandSchema,
   SetPanelProtrusionCommandSchema,
+  UpdatePanelAttributesCommandSchema,
   AutoLayoutBalloonsCommandSchema,
   EnsureReferenceSlotCommandSchema,
   RecordRevisionCommandSchema,
   ActivateRevisionCommandSchema,
+  UpsertSfxCommandSchema,
+  RemoveSfxCommandSchema,
+  UpdateSlotStatusCommandSchema,
 ]);
 
 export type MangaCommand = z.infer<typeof MangaCommandSchema>;
@@ -354,6 +430,8 @@ export interface CommandExecutionOutcome {
   revision?: Revision;
   rolledBackToParent?: boolean;
   regenerationRoute?: "txt2img" | "inpaint" | "noop";
+  unplacedBalloonIds?: string[];
+  balloonWarnings?: string[];
   diagnostics: SpecPreflightDiagnostic[];
   logEntry: CommandLogRecord;
 }

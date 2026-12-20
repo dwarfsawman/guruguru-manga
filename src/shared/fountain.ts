@@ -171,7 +171,10 @@ function isLenientCueCandidate(trimmed: string): boolean {
   if (/[。.!?、,]/.test(trimmed)) {
     return false;
   }
-  if (/^[#=@>(]/.test(trimmed)) {
+  if (/^[#=@>([《〈「『【〔［（—―…・]/.test(trimmed)) {
+    return false;
+  }
+  if (/[:：]/.test(trimmed)) {
     return false;
   }
   if (isHeadingLikeLine(trimmed)) {

@@ -16,6 +16,7 @@ export type DialogueSemanticKind =
   "dialogue" | "monologue" | "narration" | "sfx";
 export type DialogueBalloonStyle =
   | "normal"
+  | "shout"
   | "telecom"
   | "machine"
   | "vo"

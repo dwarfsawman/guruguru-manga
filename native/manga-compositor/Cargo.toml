@@ -1,0 +1,19 @@
+[package]
+name = "manga-compositor"
+version = "0.1.0"
+edition = "2021"
+description = "ADR-002 / ADR-008 native Rust CLI for high-res manga SVG rasterization, mask morphology, preview PNG compositing, and PhotoCraft-compatible 5-layer PSD export."
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = [
+  "png",
+  "jpeg",
+] }
+resvg = "0.44"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+proptest = "1.5"
+psd = "0.3"
+tempfile = "3"

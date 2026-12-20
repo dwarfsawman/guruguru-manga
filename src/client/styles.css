@@ -1,0 +1,204 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", "Yu Gothic UI", sans-serif;
+  background: #0f172a;
+  color: #e2e8f0;
+}
+
+.gm-app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+.gm-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 14px;
+  background: #1e293b;
+  border-bottom: 1px solid #334155;
+}
+
+.gm-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gm-brand {
+  font-size: 14px;
+  color: #93c5fd;
+  margin-right: 6px;
+}
+
+.gm-select,
+.gm-btn,
+.gm-link-btn {
+  background: #334155;
+  color: #f8fafc;
+  border: 1px solid #475569;
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.gm-btn:hover,
+.gm-link-btn:hover {
+  background: #475569;
+}
+
+.gm-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.gm-tool-btn.active,
+.gm-btn-primary {
+  background: #2563eb;
+  border-color: #3b82f6;
+}
+
+.gm-export-links {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.gm-status-badge {
+  font-size: 11px;
+  color: #94a3b8;
+  margin-left: auto;
+}
+
+.gm-notice {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.gm-notice-info {
+  background: #1e3a8a;
+}
+
+.gm-notice-warning {
+  background: #854d0e;
+}
+
+.gm-notice-error {
+  background: #991b1b;
+}
+
+.gm-workspace {
+  display: grid;
+  grid-template-columns: 1fr 340px;
+  flex: 1;
+  min-height: 0;
+}
+
+.gm-stage-wrap {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  overflow: auto;
+  padding: 20px;
+  background: #0f172a;
+}
+
+.gm-stage-box {
+  position: relative;
+  width: min(720px, 90%);
+  background: #ffffff;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.gm-page-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  user-select: none;
+}
+
+.gm-mask-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.gm-mask-canvas.active {
+  cursor: crosshair;
+}
+
+.gm-vertex-handle,
+.gm-gutter-handle,
+.gm-pawn-box,
+.gm-facing-dot {
+  cursor: grab;
+}
+
+.gm-inspector {
+  background: #1e293b;
+  border-left: 1px solid #334155;
+  padding: 12px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gm-card {
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.gm-card h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: #bfdbfe;
+}
+
+.gm-kv,
+.gm-muted {
+  font-size: 12px;
+  color: #94a3b8;
+  margin-bottom: 8px;
+}
+
+.gm-btn-row {
+  display: flex;
+  gap: 6px;
+}
+
+.gm-list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: #1e293b;
+  margin-bottom: 4px;
+  cursor: pointer;
+}
+
+.gm-list-item.active {
+  border: 1px solid #3b82f6;
+}
+
+.gm-btn-xs {
+  padding: 2px 6px;
+  font-size: 11px;
+}

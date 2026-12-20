@@ -242,9 +242,12 @@ interface PanelWithCenter {
 }
 
 /**
- * コマを reading direction 順に並べる(§2.5)。panelBounds の中心座標でソートする -- 行(y が近い
- * コマの集まり)ごとに束ね、行内を x でソートする(RTL=降順/右→左、LTR=昇順/左→右)。
- * 行の束ねは「直前行の平均コマ高さの半分以内の y 差」をしきい値にする(一般的なコマ割りの行検出)。
+ * コマを reading direction 順に並べる（再帰 XY カット＋斜めコマ向け行クラスタリングフォールバック）。
+ *
+ * 1. 全コマを上群・下群へ綺麗に二分できる水平ガターがあれば最上段の水平カットで分割して上→下へ再帰。
+ * 2. 水平カットが無い場合（右または左に縦通し大ゴマがある等）、垂直ガターで左右分割して
+ *    RTL は右群→左群、LTR は左群→右群の順で再帰する。
+ * 3. 斜め・重なりコマ等で軸平行カットが無い場合のみ、上端 y (`bounds[1]`) の行クラスタリングへフォールバックする。
  */
 export function orderPanelsByReadingDirection(
   panels: readonly LayoutPanel[],
@@ -261,32 +264,92 @@ export function orderPanelsByReadingDirection(
       height: height || width,
     };
   });
-  withCenters.sort((a, b) => a.centerY - b.centerY);
 
-  const rows: PanelWithCenter[][] = [];
-  for (const item of withCenters) {
-    const lastRow = rows[rows.length - 1];
-    if (lastRow) {
-      const avgCy =
-        lastRow.reduce((sum, entry) => sum + entry.centerY, 0) / lastRow.length;
-      const avgHeight =
-        lastRow.reduce((sum, entry) => sum + entry.height, 0) / lastRow.length;
-      if (Math.abs(item.centerY - avgCy) < Math.max(avgHeight * 0.5, 1e-6)) {
-        lastRow.push(item);
-        continue;
+  const CUT_EPS = 1e-4;
+
+  const orderRecursive = (group: PanelWithCenter[]): PanelWithCenter[] => {
+    if (group.length <= 1) return group;
+
+    // 1. Horizontal gutter cut (top-to-bottom)
+    const yCandidates = Array.from(
+      new Set(group.map((g) => Number(g.bounds[3].toFixed(5)))),
+    ).sort((a, b) => a - b);
+    for (const cutY of yCandidates) {
+      const top: PanelWithCenter[] = [];
+      const bottom: PanelWithCenter[] = [];
+      let valid = true;
+      for (const item of group) {
+        if (item.bounds[3] <= cutY + CUT_EPS) {
+          top.push(item);
+        } else if (item.bounds[1] >= cutY - CUT_EPS) {
+          bottom.push(item);
+        } else {
+          valid = false;
+          break;
+        }
+      }
+      if (valid && top.length > 0 && bottom.length > 0) {
+        return [...orderRecursive(top), ...orderRecursive(bottom)];
       }
     }
-    rows.push([item]);
-  }
 
-  const ordered: LayoutPanel[] = [];
-  for (const row of rows) {
-    row.sort((a, b) =>
-      direction === "rtl" ? b.centerX - a.centerX : a.centerX - b.centerX,
-    );
-    ordered.push(...row.map((entry) => entry.panel));
-  }
-  return ordered;
+    // 2. Vertical gutter cut (RTL: right-to-left, LTR: left-to-right)
+    const xCandidates = Array.from(
+      new Set(group.map((g) => Number(g.bounds[2].toFixed(5)))),
+    ).sort((a, b) => (direction === "rtl" ? b - a : a - b));
+    for (const cutX of xCandidates) {
+      const left: PanelWithCenter[] = [];
+      const right: PanelWithCenter[] = [];
+      let valid = true;
+      for (const item of group) {
+        if (item.bounds[2] <= cutX + CUT_EPS) {
+          left.push(item);
+        } else if (item.bounds[0] >= cutX - CUT_EPS) {
+          right.push(item);
+        } else {
+          valid = false;
+          break;
+        }
+      }
+      if (valid && left.length > 0 && right.length > 0) {
+        return direction === "rtl"
+          ? [...orderRecursive(right), ...orderRecursive(left)]
+          : [...orderRecursive(left), ...orderRecursive(right)];
+      }
+    }
+
+    // 3. Fallback for slanted / overlapping polygon panels: top-edge row clustering
+    const sorted = [...group].sort((a, b) => a.bounds[1] - b.bounds[1]);
+    const rows: PanelWithCenter[][] = [];
+    for (const item of sorted) {
+      const lastRow = rows[rows.length - 1];
+      if (lastRow) {
+        const avgTop =
+          lastRow.reduce((sum, entry) => sum + entry.bounds[1], 0) /
+          lastRow.length;
+        const avgHeight =
+          lastRow.reduce((sum, entry) => sum + entry.height, 0) /
+          lastRow.length;
+        if (
+          Math.abs(item.bounds[1] - avgTop) < Math.max(avgHeight * 0.45, 1e-6)
+        ) {
+          lastRow.push(item);
+          continue;
+        }
+      }
+      rows.push([item]);
+    }
+    const ordered: PanelWithCenter[] = [];
+    for (const row of rows) {
+      row.sort((a, b) =>
+        direction === "rtl" ? b.centerX - a.centerX : a.centerX - b.centerX,
+      );
+      ordered.push(...row);
+    }
+    return ordered;
+  };
+
+  return orderRecursive(withCenters).map((entry) => entry.panel);
 }
 
 // --- 発話の文字量比配分(order 順、コマ順との単調性を保つ) ---
@@ -376,6 +439,10 @@ interface CandidateSearchArgs {
   /** 顔・立ち絵などの回避領域。avoidHard=true なら重なる候補を除外、false ならスコア減点のみ。 */
   avoidZones?: Box[];
   avoidHard?: boolean;
+  /** 同一コマ内に先に配置された吹き出し位置列（読み順の単調性を保つソフト制約に使用）。 */
+  priorPanelPositions?: PageVec[];
+  /** 同一コマ内に後続の吹き出しが残っているか（RTL で最初の吹き出しが左端を先に占有するのを防ぐ）。 */
+  hasRemainingInPanel?: boolean;
   random: () => number;
 }
 
@@ -400,14 +467,36 @@ function preferredCenterBonus(position: PageVec, preferred: PageVec): number {
  * (グリッドは行列カウンタから、preferredCenter はクランプ後座標から -- 浮動小数の演算順序を
  * 変えないため、ここでは再計算しない)。
  */
+function violatesPanelReadingOrder(
+  position: PageVec,
+  size: PageVec,
+  priors: readonly PageVec[],
+  direction: "rtl" | "ltr",
+): boolean {
+  const sameColSpan = Math.max(0.06, size.x * 0.55);
+  for (const prev of priors) {
+    const dx = position.x - prev.x;
+    const dy = position.y - prev.y;
+    if (direction === "rtl") {
+      if (dx > 0.02) return true;
+      if (dx > -sameColSpan && dy < -0.015) return true;
+    } else {
+      if (dx < -0.02) return true;
+      if (dx < sameColSpan && dy < -0.015) return true;
+    }
+  }
+  return false;
+}
+
 function evaluateCandidate(
   position: PageVec,
   ty: number,
-  effectiveTx: number,
+  scanTx: number,
   args: CandidateSearchArgs,
 ): Candidate | null {
   const {
     size,
+    direction,
     obstacles,
     pageBounds,
     insidePanelCheck,
@@ -416,6 +505,8 @@ function evaluateCandidate(
     preferredCenter,
     avoidZones,
     avoidHard,
+    priorPanelPositions,
+    hasRemainingInPanel,
   } = args;
   if (
     position.x - size.x / 2 < pageBounds[0] ||
@@ -436,6 +527,20 @@ function evaluateCandidate(
   if (obstacles.some((obstacle) => boxesOverlap(candidateBox, obstacle))) {
     return null;
   }
+  const orderViolated =
+    Boolean(priorPanelPositions && priorPanelPositions.length > 0) &&
+    violatesPanelReadingOrder(position, size, priorPanelPositions!, direction);
+  // Early balloons in a multi-balloon panel must not greedily occupy the exit side (left half in RTL / right half in LTR),
+  // otherwise subsequent balloons have no room on the exit side and get pushed back to the entry side (inverting order).
+  const panelSpanX = Math.max(1e-6, args.bounds[2] - args.bounds[0]);
+  const exitSideBlocked =
+    Boolean(hasRemainingInPanel) &&
+    (direction === "rtl"
+      ? position.x < args.bounds[0] + panelSpanX * 0.45
+      : position.x > args.bounds[2] - panelSpanX * 0.45);
+  if ((orderViolated || exitSideBlocked) && avoidHard) {
+    return null;
+  }
   // 回避領域(顔・立ち絵): strict パスでは重なる候補を候補から外す。relax パスでは
   // 重なり面積比に応じた強い減点(上部優先スコアの振れ幅 2 を上回る 6)で「なるべく外す」。
   let avoidPenalty = 0;
@@ -453,13 +558,19 @@ function evaluateCandidate(
     }
   }
 
-  // ソフト制約スコア: コマ上部優先(y が小さいほど高得点)、reading direction 優先方向、
-  // avoidPanelBoxes との重なり回避(narration)、話者近接ボーナス、preferredCenter 近傍ボーナス、
-  // サイズが大きいほど微減点。
+  // ソフト制約スコア: コマ上部優先(y が小さいほど高得点)、reading direction 優先方向(scanTx=0 が読み始め側)、
+  // 同一コマ内の先行吹き出しに対する読み順単調性(avoidPenalty=6 を上回る -15)、avoidPanelBoxes との重なり回避(narration)、
+  // 同一コマ話者近接ボーナス、preferredCenter 近傍ボーナス、サイズが大きいほど微減点。
   let score = 0;
   score -= avoidPenalty;
+  if (orderViolated) {
+    score -= 15;
+  }
+  if (exitSideBlocked) {
+    score -= 10;
+  }
   score -= ty * 2; // 上部優先(row=0 が最上段)
-  score -= effectiveTx * 0.3; // 走査方向を弱くスコアにも反映(同点になりすぎないように)
+  score -= scanTx * 0.3; // 走査方向(0=読み始め側→1=読み終わり側)をスコアに反映
   if (avoidPanelBoxes) {
     for (const panelBox of avoidPanelBoxes) {
       if (
@@ -473,12 +584,18 @@ function evaluateCandidate(
       }
     }
   }
-  if (anchorHint) {
+  if (
+    anchorHint &&
+    anchorHint.x >= args.bounds[0] &&
+    anchorHint.x <= args.bounds[2] &&
+    anchorHint.y >= args.bounds[1] &&
+    anchorHint.y <= args.bounds[3]
+  ) {
     const dist = Math.hypot(
       position.x - anchorHint.x,
       position.y - anchorHint.y,
     );
-    score += Math.max(0, 0.5 - dist);
+    score += Math.max(0, 0.25 - dist * 0.5);
   }
   if (preferredCenter) {
     score += preferredCenterBonus(position, preferredCenter);
@@ -508,9 +625,10 @@ function searchBestCandidate(args: CandidateSearchArgs): PageVec | null {
     for (let col = 0; col < CANDIDATE_GRID; col += 1) {
       const tx = CANDIDATE_GRID === 1 ? 0 : col / (CANDIDATE_GRID - 1);
       // RTL は右寄り(x が大きい方)から、LTR は左寄りから優先して走査する。
+      // tx=0 が常に「読み始め側」(RTL=右端, LTR=左端)なので evaluateCandidate へは tx を渡す。
       const effectiveTx = direction === "rtl" ? 1 - tx : tx;
       const x = minX + effectiveTx * (maxX - minX);
-      const candidate = evaluateCandidate({ x, y }, ty, effectiveTx, args);
+      const candidate = evaluateCandidate({ x, y }, ty, tx, args);
       if (candidate) {
         candidates.push(candidate);
       }
@@ -525,10 +643,14 @@ function searchBestCandidate(args: CandidateSearchArgs): PageVec | null {
     };
     const spanX = Math.max(1e-9, maxX - minX);
     const spanY = Math.max(1e-9, maxY - minY);
+    const scanTx =
+      direction === "rtl"
+        ? (maxX - position.x) / spanX
+        : (position.x - minX) / spanX;
     const candidate = evaluateCandidate(
       position,
       (position.y - minY) / spanY,
-      (position.x - minX) / spanX,
+      scanTx,
       args,
     );
     if (candidate) {
@@ -615,13 +737,19 @@ function buildBalloonObject(
     shape:
       style === "telecom"
         ? "spike"
-        : style === "machine"
-          ? "roundRect"
-          : isThought
-            ? "thought"
-            : item.text.replace(/\s+/g, "").length >= 34
-              ? "compound"
-              : "ellipse",
+        : style === "shout"
+          ? "jagged"
+          : style === "vo"
+            ? "cloud"
+            : style === "machine" || style === "monitor"
+              ? "roundRect"
+              : style === "caption"
+                ? "caption"
+                : isThought
+                  ? "thought"
+                  : item.text.replace(/\s+/g, "").length >= 34
+                    ? "compound"
+                    : "ellipse",
     size,
     fill: DEFAULT_BOX_FILL,
     strokeColor: DEFAULT_BOX_STROKE_COLOR,
@@ -812,6 +940,30 @@ export function runDialogueAutoLayout(
     existingObjects.map((object) => object.id),
   );
   const lastPositionBySpeaker = new Map<string, PageVec>();
+  const placedPositionsByPanel = new Map<number, PageVec[]>();
+
+  // Precompute total item count per resolved panel index so early balloons leave room on the exit side
+  const totalItemsByPanel = new Map<number, number>();
+  for (const entry of distributed) {
+    const prefIdx = entry.item.preferredPanelId
+      ? orderedPanels.findIndex((p) => p.id === entry.item.preferredPanelId)
+      : -1;
+    const resolvedIdx = entry.item.preferredPanelId
+      ? prefIdx >= 0
+        ? prefIdx
+        : null
+      : entry.panelIndex;
+    if (
+      resolvedIdx !== null &&
+      (entry.item.semanticKind !== "narration" ||
+        Boolean(entry.item.preferredPanelId))
+    ) {
+      totalItemsByPanel.set(
+        resolvedIdx,
+        (totalItemsByPanel.get(resolvedIdx) ?? 0) + 1,
+      );
+    }
+  }
   /**
    * 直近で panel ベースに配置できたアイテムの実際のコマ index(-1 = まだ無し)。担当コマへのフォール
    * バック探索(下記)の起点として使い、発話順とコマ順の単調性(order_index 昇順で panelId のコマ順が
@@ -851,7 +1003,7 @@ export function runDialogueAutoLayout(
     let anyVariantFitsPanelRatio = false;
     let relaxedUsed = false;
 
-    if (item.semanticKind === "narration") {
+    if (item.semanticKind === "narration" && !hasPreferredPanel) {
       // ページ全体候補(コマ非依存)。コマの上に極力被らないようスコアで回避する。
       for (const relaxed of passes) {
         const found = searchPageWideVariants({
@@ -940,6 +1092,9 @@ export function runDialogueAutoLayout(
           if (!relaxed && !coverageAllows(index, variant)) {
             continue;
           }
+          const priorInPanel = placedPositionsByPanel.get(index) ?? [];
+          const hasRemainingInPanel =
+            priorInPanel.length + 1 < (totalItemsByPanel.get(index) ?? 1);
           const found = searchBestCandidate({
             bounds,
             size: variant,
@@ -951,6 +1106,8 @@ export function runDialogueAutoLayout(
             preferredCenter: item.preferredCenter ?? null,
             avoidZones: avoidZoneBoxes,
             avoidHard: !relaxed,
+            priorPanelPositions: priorInPanel,
+            hasRemainingInPanel,
             random,
           });
           if (found) {
@@ -1049,6 +1206,9 @@ export function runDialogueAutoLayout(
 
       if (position && targetPanel) {
         lastAssignedPanelIndex = placedPanelIndex;
+        const list = placedPositionsByPanel.get(placedPanelIndex) ?? [];
+        list.push(position);
+        placedPositionsByPanel.set(placedPanelIndex, list);
       }
 
       if (!position) {
@@ -1083,9 +1243,10 @@ export function runDialogueAutoLayout(
     }
     usedObjectIds.add(objectId);
     let object: PageObject;
-    if (["vo", "caption", "monitor"].includes(item.balloonStyle ?? "")) {
+    if (["caption", "monitor"].includes(item.balloonStyle ?? "")) {
       object = buildNarrationObject(objectId, item, position, size);
     } else if (
+      item.balloonStyle === "vo" ||
       item.semanticKind === "dialogue" ||
       item.semanticKind === "monologue"
     ) {

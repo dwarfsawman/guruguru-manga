@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   layoutText,
+  parseRubySegments,
+  stripRubyAnnotations,
   type FontMetricsProvider,
   type GlyphMetrics,
 } from "./textLayout.ts";
@@ -377,4 +379,78 @@ test("layoutText: 空文字列でも例外を投げない", () => {
   const result = layoutText(fakeProvider(), content(""));
   assert.equal(result.glyphs.length, 0);
   assert.equal(result.lineCount, 1);
+});
+
+// --- ADR-008 ルビ・縦中横混在 ---
+
+test("parseRubySegments / stripRubyAnnotations: 明示パイプ・暗黙漢字ルビを解決しつつ単独括弧は維持する", () => {
+  const segs = parseRubySegments(
+    "｜超電磁砲《レールガン》と漢字《かんじ》と《タイトル》",
+  );
+  assert.deepEqual(segs, [
+    { base: "超電磁砲", ruby: "レールガン" },
+    { base: "と" },
+    { base: "漢字", ruby: "かんじ" },
+    { base: "と《タイトル》" },
+  ]);
+  assert.equal(
+    stripRubyAnnotations(
+      "｜超電磁砲《レールガン》と漢字《かんじ》と《タイトル》",
+    ),
+    "超電磁砲と漢字と《タイトル》",
+  );
+});
+
+test("layoutText vertical: ルビグリフを親文字の右側に0.5倍サイズで配置し縦中横と共存できる", () => {
+  const size = 0.1;
+  const result = layoutText(
+    fakeProvider(),
+    content("｜電磁砲《レール》98%", { direction: "vertical", size }),
+  );
+  const baseGlyphs = result.glyphs.filter((g) => !g.isRuby);
+  const rubyGlyphs = result.glyphs.filter((g) => g.isRuby);
+  assert.deepEqual(
+    baseGlyphs.map((g) => g.char),
+    ["電", "磁", "砲", "9", "8", "%"],
+  );
+  assert.deepEqual(
+    rubyGlyphs.map((g) => g.char),
+    ["レ", "ー", "ル"],
+  );
+  const baseEmScale = size / UNITS_PER_EM;
+  closeTo(rubyGlyphs[0]!.emScale, baseEmScale * 0.5, "ルビは0.5倍スケール");
+  assert.ok(
+    rubyGlyphs.every((rg) => rg.x > baseGlyphs[0]!.x),
+    "縦書きルビは親文字より右側(x大)に配置される",
+  );
+  assert.equal(rubyGlyphs[1]!.rotationDeg, 90, "縦書きルビ内のーは90度回転");
+  const tatechuyoko = baseGlyphs.slice(-3);
+  assert.equal(new Set(tatechuyoko.map((g) => g.y)).size, 1);
+});
+
+test("layoutText horizontal: ルビグリフを親文字の上側に0.5倍サイズで配置する", () => {
+  const size = 0.1;
+  const result = layoutText(
+    fakeProvider(),
+    content("未来《あした》へ", { direction: "horizontal", size }),
+  );
+  const baseGlyphs = result.glyphs.filter((g) => !g.isRuby);
+  const rubyGlyphs = result.glyphs.filter((g) => g.isRuby);
+  assert.deepEqual(
+    baseGlyphs.map((g) => g.char),
+    ["未", "来", "へ"],
+  );
+  assert.deepEqual(
+    rubyGlyphs.map((g) => g.char),
+    ["あ", "し", "た"],
+  );
+  assert.ok(
+    rubyGlyphs.every((rg) => rg.y < baseGlyphs[0]!.y),
+    "横書きルビは親文字より上側(y小)に配置される",
+  );
+  closeTo(
+    rubyGlyphs[0]!.emScale,
+    (size / UNITS_PER_EM) * 0.5,
+    "横書きルビは0.5倍スケール",
+  );
 });

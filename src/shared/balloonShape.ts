@@ -60,14 +60,19 @@ function ellipsePath(rx: number, ry: number): string {
   ].join(" ");
 }
 
-/** 角丸矩形の角半径(円弧、非楕円弧)。 */
-function roundedCornerRadius(rx: number, ry: number): number {
-  return Math.min(rx, ry) * 0.5;
+/** 角丸矩形の角半径(円弧、非楕円弧)。`roundRect` は控えめな HUD 角丸、`rounded` は従来のカプセル寄り角丸。 */
+function roundedCornerRadius(rx: number, ry: number, ratio = 0.5): number {
+  return Math.min(rx, ry) * ratio;
+}
+
+/** シャープなナレーション・キャプション矩形の閉パス。中心=原点。 */
+function sharpRectPath(rx: number, ry: number): string {
+  return `M ${fmt(-rx)} ${fmt(-ry)} L ${fmt(rx)} ${fmt(-ry)} L ${fmt(rx)} ${fmt(ry)} L ${fmt(-rx)} ${fmt(ry)} Z`;
 }
 
 /** 角丸矩形の閉パス。中心=原点。 */
-function roundedRectPath(rx: number, ry: number): string {
-  const r = roundedCornerRadius(rx, ry);
+function roundedRectPath(rx: number, ry: number, cornerRatio = 0.5): string {
+  const r = roundedCornerRadius(rx, ry, cornerRatio);
   const x0 = -rx;
   const y0 = -ry;
   const x1 = rx;
@@ -157,10 +162,12 @@ export function balloonBodyPath(shape: BalloonShape, size: PageVec): string {
   const rx = Math.max(1e-6, size.x / 2);
   const ry = Math.max(1e-6, size.y / 2);
   switch (shape) {
-    case "roundRect":
     case "caption":
+      return sharpRectPath(rx, ry);
+    case "roundRect":
+      return roundedRectPath(rx, ry, 0.2);
     case "rounded":
-      return roundedRectPath(rx, ry);
+      return roundedRectPath(rx, ry, 0.5);
     case "cloud":
     case "thought":
       return cloudPath(rx, ry, balloonBumpCount(size));
@@ -328,8 +335,13 @@ function roundedBoundaryLocate(
 }
 
 /** 角丸矩形の union 輪郭。根本 A からピースを atan2 増加方向へ一周歩いて根本 B まで。 */
-function roundedUnionPath(rx: number, ry: number, gap: TailGap): string {
-  const r = roundedCornerRadius(rx, ry);
+function roundedUnionPath(
+  rx: number,
+  ry: number,
+  gap: TailGap,
+  cornerRatio = 0.5,
+): string {
+  const r = roundedCornerRadius(rx, ry, cornerRatio);
   const pieces = roundedRectPieces(rx, ry, r);
   const a = roundedBoundaryLocate(
     rx,
@@ -484,10 +496,12 @@ export function balloonUnionPath(
   }
   const gap = tailGap(rx, ry, tail);
   switch (shape) {
-    case "roundRect":
     case "caption":
+      return roundedUnionPath(rx, ry, gap, 0.02);
+    case "roundRect":
+      return roundedUnionPath(rx, ry, gap, 0.2);
     case "rounded":
-      return roundedUnionPath(rx, ry, gap);
+      return roundedUnionPath(rx, ry, gap, 0.5);
     case "cloud":
       return cloudUnionPath(rx, ry, balloonBumpCount(size), gap);
     case "spike":
@@ -499,6 +513,93 @@ export function balloonUnionPath(
     default:
       return ellipseUnionPath(rx, ry, gap);
   }
+}
+
+/**
+ * PhotoCraft 非破壊レイヤー分離（ADR-008: `balloon_*_tail` 層）向けのしっぽ塗りつぶし専用パス（ローカル座標）。
+ * `balloonUnionPath` と完全に同一の境界切断点 A/B を使うため、`fillSvg` + `tailSvg` + `strokeSvg(unionD)` の
+ * 3層合成時に隙間も内側の黒線シームも発生しない。
+ */
+export function balloonTailFillPath(
+  shape: BalloonShape,
+  size: PageVec,
+  tail: BalloonTail,
+): string {
+  if (shape === "thought") return "";
+  if (shape === "compound") {
+    return compoundTailPath(size, tail);
+  }
+  const rx = Math.max(1e-6, size.x / 2);
+  const ry = Math.max(1e-6, size.y / 2);
+  const gap = tailGap(rx, ry, tail);
+
+  let a: PageVec;
+  let b: PageVec;
+  switch (shape) {
+    case "caption":
+    case "roundRect":
+    case "rounded": {
+      const r = roundedCornerRadius(
+        rx,
+        ry,
+        shape === "caption" ? 0.02 : shape === "roundRect" ? 0.2 : 0.5,
+      );
+      a = roundedBoundaryLocate(
+        rx,
+        ry,
+        r,
+        Math.cos(gap.phi + gap.alpha),
+        Math.sin(gap.phi + gap.alpha),
+      ).p;
+      b = roundedBoundaryLocate(
+        rx,
+        ry,
+        r,
+        Math.cos(gap.phi - gap.alpha),
+        Math.sin(gap.phi - gap.alpha),
+      ).p;
+      break;
+    }
+    case "cloud": {
+      const points = cloudPoints(rx, ry, balloonBumpCount(size));
+      const order = spliceIndices(points, gap);
+      a = points[order[0]!]!;
+      b = points[order[order.length - 1]!]!;
+      break;
+    }
+    case "spike":
+    case "jagged": {
+      const points = jaggedPoints(rx, ry, balloonSpikeCount(size));
+      let order = spliceIndices(points, gap);
+      while (order.length > 2 && order[0]! % 2 === 1) {
+        order = order.slice(1);
+      }
+      while (order.length > 2 && order[order.length - 1]! % 2 === 1) {
+        order = order.slice(0, -1);
+      }
+      a = points[order[0]!]!;
+      b = points[order[order.length - 1]!]!;
+      break;
+    }
+    case "ellipse":
+    default: {
+      a = ellipseBoundaryPoint(
+        rx,
+        ry,
+        Math.cos(gap.phi + gap.alpha),
+        Math.sin(gap.phi + gap.alpha),
+      );
+      b = ellipseBoundaryPoint(
+        rx,
+        ry,
+        Math.cos(gap.phi - gap.alpha),
+        Math.sin(gap.phi - gap.alpha),
+      );
+      break;
+    }
+  }
+
+  return `M 0 0 L ${fmt(a.x)} ${fmt(a.y)} L ${fmt(gap.tip.x)} ${fmt(gap.tip.y)} L ${fmt(b.x)} ${fmt(b.y)} Z`;
 }
 
 /** thought のしっぽ円列(本体寄りから tip へ向かって小さくなる3円)。 */

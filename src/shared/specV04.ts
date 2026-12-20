@@ -611,10 +611,17 @@ export function projectPawnToCanvas(
 // --- ADR-006 非対称プリフライト検証 (agent = ハード制約 / human = 非ブロッキング警告) ---
 
 export interface SpecPreflightDiagnostic {
-  code: "degenerate-panel-area" | "closeup-crowding";
+  code:
+    | "degenerate-panel-area"
+    | "closeup-crowding"
+    | "balloon-unplaced"
+    | "balloon-layout-warning";
   severity: "error" | "warning";
   panelId: string;
+  balloonId?: string;
   message: string;
+  hint?: string;
+  details?: Record<string, unknown>;
 }
 
 const MIN_VALID_PANEL_AREA = 0.003;
@@ -648,6 +655,8 @@ export function validateSpecV04Preflight(
         severity: "error",
         panelId: panel.id,
         message: `Panel "${panel.id}" area (${area.toFixed(5)}) is below minimum (${MIN_VALID_PANEL_AREA})`,
+        hint: `Panel "${panel.id}" is too small (area ${area.toFixed(5)} < ${MIN_VALID_PANEL_AREA}). Widen the panel, adjust split coordinates, or choose a standard preset via "bun run cli presets".`,
+        details: { area, minArea: MIN_VALID_PANEL_AREA },
       });
     }
 
@@ -657,6 +666,12 @@ export function validateSpecV04Preflight(
         severity: actor === "agent" ? "error" : "warning",
         panelId: panel.id,
         message: `Closeup panel "${panel.id}" contains ${panel.subjects.length} subjects (recommended: 1)`,
+        hint: `shotScale="closeup" allows at most 1 StagePawn when actor="agent". Run 'bun run cli update-panel --project <projectId> --page <pageId> --panel ${panel.id} --shot-scale medium --expected-version <v>' (or 'wide'), or keep only 1 pawn in the panel.`,
+        details: {
+          shotScale: panel.shotScale,
+          subjectCount: panel.subjects.length,
+          maxSubjectsForAgent: 1,
+        },
       });
     }
   }

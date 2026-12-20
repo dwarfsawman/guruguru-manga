@@ -1,0 +1,63 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "sam3.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "sam3_text_encoder.safetensors",
+      "type": "sd3"
+    }
+  },
+  "3": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "source.png"
+    }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": ["2", 0],
+      "text": "hand"
+    }
+  },
+  "5": {
+    "class_type": "CreateBoundingBoxes",
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "bboxes": "[]",
+      "editor_state": []
+    }
+  },
+  "6": {
+    "class_type": "SAM3_Detect",
+    "inputs": {
+      "model": ["1", 0],
+      "image": ["3", 0],
+      "conditioning": ["4", 0],
+      "bboxes": ["5", 1],
+      "threshold": 0.45,
+      "refine_iterations": 2,
+      "individual_masks": false
+    }
+  },
+  "7": {
+    "class_type": "MaskToImage",
+    "inputs": {
+      "mask": ["6", 0]
+    }
+  },
+  "8": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["7", 0],
+      "filename_prefix": "guruguru_sam3_mask"
+    }
+  }
+}

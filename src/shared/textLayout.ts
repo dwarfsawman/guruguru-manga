@@ -1,5 +1,5 @@
 /**
- * テキストレイアウト純ロジック(Docs/Feature-CGCollectionSuite.md P2)。
+ * テキストレイアウト純ロジック(Docs/Feature-CGCollectionSuite.md P2 + ADR-008 ルビ・縦中横対応)。
  * フォントパーサ(fontkit)には依存しない — `FontMetricsProvider` インターフェース経由でグリフの
  * アウトライン/送り幅を受け取る(実装は `src/server/fonts.ts` の fontkit ラッパ)。こうすることで、
  * このモジュールは実フォント無しの偽 provider(等幅メトリクス決め打ち)でゴールデンテストできる
@@ -8,9 +8,9 @@
  * 座標系:「テキストブロックの中心 = 原点」の page 単位(width-relative, `pageObjects.ts` と同じスケール)。
  * `renderTextSvg`(`textSvg.ts`)が object の position/rotation 分だけ平行移動+回転して初めてページ座標になる。
  *
- * グリフのパス(`GlyphMetrics.pathD`)はフォント内部座標系(y 上向き正、原点はベースライン左端のペン位置)
- * のまま持ち回す — ページ座標(y 下向き正)への変換は `PositionedGlyph.emScale`(=style.size/unitsPerEm)を
- * 使って `scale(emScale, -emScale)` を掛けるだけで済む(`textSvg.ts` が担当)。
+ * ルビ記法（ADR-008）:
+ * - 明示区切り: `｜親文字《ルビ》` / `|親文字《ルビ》`
+ * - 暗黙漢字区切り: `漢字《かんじ》`（直前の連続した漢字列に付与。直前に漢字や｜が無い単独の `《...》` は通常括弧として維持）
  */
 import type {
   TextAlign,
@@ -56,7 +56,7 @@ export interface PositionedGlyph {
   /** ページ座標系でのグリフ原点(ブロック中心を原点とする)。 */
   x: number;
   y: number;
-  /** ページ単位への倍率(= style.size / unitsPerEm)。 */
+  /** ページ単位への倍率(= style.size / unitsPerEm)。ルビの場合は親文字の 0.5 倍。 */
   emScale: number;
   /** 縦中横など、横方向だけ追加で縮小する倍率。省略時は1。 */
   scaleX?: number;
@@ -65,6 +65,8 @@ export interface PositionedGlyph {
   /** 回転軸(フォント内部座標系)。advanceWidth/2, (ascent+descent)/2。 */
   centerX: number;
   centerY: number;
+  /** ルビ文字として配置されたグリフの場合 true。 */
+  isRuby?: boolean;
 }
 
 export interface TextLayoutBBox {
@@ -84,6 +86,19 @@ export interface TextLayoutResult {
 export interface TextLayoutOptions {
   /** 折り返し幅(page 単位)。横書き=行の最大幅、縦書き=列の最大高さ。未指定/0以下は折り返し無し。 */
   maxWidth?: number;
+}
+
+export interface RubySegment {
+  base: string;
+  ruby?: string;
+}
+
+interface RubySpan {
+  /** 親文字列内の文字インデックス（inclusive）。 */
+  start: number;
+  /** 親文字列内の文字インデックス（exclusive）。 */
+  end: number;
+  ruby: string;
 }
 
 /** 縦書きフォールバック: vert 代替が無い時に 90° 回転して代用する記号類。 */
@@ -143,6 +158,17 @@ const LEADING_PROHIBITED = new Set([
   "）",
   "」",
   "』",
+  "》",
+  "〉",
+  "】",
+  "〕",
+  "］",
+  "・",
+  "―",
+  "—",
+  "…",
+  "‥",
+  "〜",
   "，",
   "．",
   "ゃ",
@@ -184,6 +210,77 @@ const KINSOKU_MAX_STEPS = 40;
 
 const PUNCT_OFFSET_EM = 0.6;
 const SMALL_KANA_OFFSET_EM = 0.1;
+const RUBY_SCALE = 0.5;
+
+const RUBY_TOKEN_RE =
+  /(?:[｜|]([^｜|《》\n]+)《([^》\n]+)》)|([\p{Script=Han}々〆ヶ]+)《([^》\n]+)》/gu;
+
+/**
+ * テキスト中の日本語ルビ記法をパースして親文字とルビのセグメント列を返す。
+ * `｜親文字《ルビ》` / `|親文字《ルビ》` / `漢字《ルビ》` に対応し、
+ * 直前にパイプも漢字も無い単独の `《タイトル》` は通常括弧テキストとして保持する。
+ */
+export function parseRubySegments(text: string): RubySegment[] {
+  if (!text.includes("《")) {
+    return text ? [{ base: text }] : [];
+  }
+  const segments: RubySegment[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(RUBY_TOKEN_RE)) {
+    const index = match.index ?? 0;
+    if (index > cursor) {
+      segments.push({ base: text.slice(cursor, index) });
+    }
+    const base = match[1] ?? match[3] ?? "";
+    const ruby = match[2] ?? match[4] ?? "";
+    if (base && ruby) {
+      segments.push({ base, ruby });
+    } else {
+      segments.push({ base: match[0] });
+    }
+    cursor = index + match[0].length;
+  }
+  if (cursor < text.length) {
+    segments.push({ base: text.slice(cursor) });
+  }
+  return segments;
+}
+
+/**
+ * セリフ一覧（`.txt` / `.json`）出力向けにルビ記法を取り除いたプレーンテキストを生成する。
+ */
+export function stripRubyAnnotations(text: string): string {
+  if (!text.includes("《")) return text;
+  return parseRubySegments(text)
+    .map((seg) => seg.base)
+    .join("");
+}
+
+function extractParagraphRubySpans(paragraph: string): {
+  plainText: string;
+  spans: RubySpan[];
+} {
+  if (!paragraph.includes("《")) {
+    return { plainText: paragraph, spans: [] };
+  }
+  const segments = parseRubySegments(paragraph);
+  let plainText = "";
+  let charCursor = 0;
+  const spans: RubySpan[] = [];
+  for (const seg of segments) {
+    const len = Array.from(seg.base).length;
+    plainText += seg.base;
+    if (seg.ruby && len > 0) {
+      spans.push({
+        start: charCursor,
+        end: charCursor + len,
+        ruby: seg.ruby,
+      });
+    }
+    charCursor += len;
+  }
+  return { plainText, spans };
+}
 
 /** unknown な文字列を Array.from で分解する(サロゲートペアは1文字として扱う。結合文字列は非対応)。 */
 function toChars(text: string): string[] {
@@ -265,25 +362,32 @@ function phraseBreaks(chars: string[]): Set<number> {
   return result;
 }
 
+interface LayoutCell {
+  text: string;
+  paragraphIndex: number;
+  charStart: number;
+  charEnd: number;
+}
+
 /**
  * 貪欲法での折り返し + 簡易禁則処理。`measureAdvance` は「この文字を追加する時の送り幅(page 単位)」。
  * `maxExtent` が undefined/0以下なら折り返さない(禁則処理も適用対象が無いので実質no-op)。
  */
-function wrapParagraph(
-  chars: string[],
-  measureAdvance: (char: string) => number,
+function wrapCells(
+  cells: LayoutCell[],
+  measureAdvance: (cell: LayoutCell) => number,
   maxExtent: number | undefined,
-): string[][] {
-  if (chars.length === 0) {
+): LayoutCell[][] {
+  if (cells.length === 0) {
     return [[]];
   }
-  const lines: string[][] = [];
-  let current: string[] = [];
+  const lines: LayoutCell[][] = [];
+  let current: LayoutCell[] = [];
   let currentExtent = 0;
-  const breaks = phraseBreaks(chars);
+  const breaks = phraseBreaks(cells.map((c) => c.text));
   let sourceIndex = 0;
-  for (const ch of chars) {
-    const advance = measureAdvance(ch);
+  for (const cell of cells) {
+    const advance = measureAdvance(cell);
     if (
       maxExtent !== undefined &&
       maxExtent > 0 &&
@@ -313,7 +417,7 @@ function wrapParagraph(
         currentExtent = 0;
       }
     }
-    current.push(ch);
+    current.push(cell);
     currentExtent += advance;
     sourceIndex += 1;
   }
@@ -325,7 +429,7 @@ function wrapParagraph(
  * 禁則処理: 行頭禁則文字は前の行末へ追い込み(ぶら下げ、width超過を許容)、行末禁則文字は次行へ送る。
  * ステップ数に全体上限を掛けて無限ループを防ぐ(病的な入力 -- 禁則文字の連続等 -- でも必ず停止する)。
  */
-function applyKinsoku(lines: string[][]): string[][] {
+function applyKinsoku(lines: LayoutCell[][]): LayoutCell[][] {
   if (lines.length <= 1) {
     return lines;
   }
@@ -336,7 +440,7 @@ function applyKinsoku(lines: string[][]): string[][] {
     const next = lines[i + 1]!;
     while (
       next.length > 0 &&
-      LEADING_PROHIBITED.has(next[0]!) &&
+      LEADING_PROHIBITED.has(next[0]!.text) &&
       steps < KINSOKU_MAX_STEPS
     ) {
       cur.push(next.shift()!);
@@ -344,7 +448,7 @@ function applyKinsoku(lines: string[][]): string[][] {
     }
     while (
       cur.length > 1 &&
-      TRAILING_PROHIBITED.has(cur[cur.length - 1]!) &&
+      TRAILING_PROHIBITED.has(cur[cur.length - 1]!.text) &&
       steps < KINSOKU_MAX_STEPS
     ) {
       next.unshift(cur.pop()!);
@@ -417,21 +521,47 @@ function layoutHorizontal(
 ): TextLayoutResult {
   const lineHeight = style.size * ctx.lineSpacing;
   const paragraphs = text.split("\n");
-  const allLines: string[][] = [];
-  for (const paragraph of paragraphs) {
-    const chars = toChars(paragraph);
-    const measureAdvance = (ch: string) =>
-      ctx.getGlyph(ch).advanceWidth * ctx.emScale * ctx.letterSpacing;
-    allLines.push(...wrapParagraph(chars, measureAdvance, ctx.maxWidth));
-  }
+  const allLines: LayoutCell[][] = [];
+  const paragraphSpans: RubySpan[][] = [];
+
+  paragraphs.forEach((paragraph, paragraphIndex) => {
+    const extracted = extractParagraphRubySpans(paragraph);
+    paragraphSpans.push(extracted.spans);
+    const chars = toChars(extracted.plainText);
+    const cells: LayoutCell[] = chars.map((ch, idx) => ({
+      text: ch,
+      paragraphIndex,
+      charStart: idx,
+      charEnd: idx + 1,
+    }));
+    const measureAdvance = (cell: LayoutCell) =>
+      ctx.getGlyph(cell.text).advanceWidth * ctx.emScale * ctx.letterSpacing;
+    allLines.push(...wrapCells(cells, measureAdvance, ctx.maxWidth));
+  });
 
   const lineWidths: number[] = [];
   const rawGlyphsByLine: PositionedGlyph[][] = [];
+  const placedCellRangesByLine: Array<
+    Array<{
+      cell: LayoutCell;
+      startX: number;
+      endX: number;
+      baselineY: number;
+    }>
+  > = [];
+
   allLines.forEach((line, lineIndex) => {
     let cursorX = 0;
     const baselineY = lineIndex * lineHeight;
     const lineGlyphs: PositionedGlyph[] = [];
-    for (const ch of line) {
+    const placedCells: Array<{
+      cell: LayoutCell;
+      startX: number;
+      endX: number;
+      baselineY: number;
+    }> = [];
+    for (const cell of line) {
+      const ch = cell.text;
       const glyph = ctx.getGlyph(ch);
       const advancePage = glyph.advanceWidth * ctx.emScale * ctx.letterSpacing;
       lineGlyphs.push({
@@ -444,23 +574,98 @@ function layoutHorizontal(
         centerX: glyph.advanceWidth / 2,
         centerY: (provider.ascent + provider.descent) / 2,
       });
+      placedCells.push({
+        cell,
+        startX: cursorX,
+        endX: cursorX + advancePage,
+        baselineY,
+      });
       cursorX += advancePage;
     }
     lineWidths.push(cursorX);
     rawGlyphsByLine.push(lineGlyphs);
+    placedCellRangesByLine.push(placedCells);
   });
 
   const blockWidth = lineWidths.length ? Math.max(0, ...lineWidths) : 0;
   const glyphs: PositionedGlyph[] = [];
+  const ascentPage = provider.ascent * ctx.emScale;
+  const descentPage = provider.descent * ctx.emScale; // 通常は負
+  const rubyEmScale = ctx.emScale * RUBY_SCALE;
+  const rubySize = style.size * RUBY_SCALE;
+  let rubyMinX = Number.POSITIVE_INFINITY;
+  let rubyMaxX = Number.NEGATIVE_INFINITY;
+  let rubyMinY = Number.POSITIVE_INFINITY;
+  let rubyMaxY = Number.NEGATIVE_INFINITY;
+  let hasRuby = false;
+
   rawGlyphsByLine.forEach((lineGlyphs, lineIndex) => {
     const shiftX = alignShift(ctx.align, lineWidths[lineIndex]!, blockWidth);
     for (const glyph of lineGlyphs) {
       glyphs.push({ ...glyph, x: glyph.x + shiftX });
     }
+
+    const placedCells = placedCellRangesByLine[lineIndex] ?? [];
+    const spansSeenOnLine = new Set<string>();
+    for (const entry of placedCells) {
+      const spans = paragraphSpans[entry.cell.paragraphIndex];
+      if (!spans || spans.length === 0) continue;
+      for (let spanIdx = 0; spanIdx < spans.length; spanIdx += 1) {
+        const span = spans[spanIdx]!;
+        if (
+          entry.cell.charStart < span.end &&
+          entry.cell.charEnd > span.start
+        ) {
+          const spanKey = `${entry.cell.paragraphIndex}:${spanIdx}`;
+          if (spansSeenOnLine.has(spanKey)) continue;
+          spansSeenOnLine.add(spanKey);
+
+          const matching = placedCells.filter(
+            (c) =>
+              c.cell.paragraphIndex === entry.cell.paragraphIndex &&
+              c.cell.charStart < span.end &&
+              c.cell.charEnd > span.start,
+          );
+          if (matching.length === 0) continue;
+          const baseStartX = matching[0]!.startX + shiftX;
+          const baseEndX = matching[matching.length - 1]!.endX + shiftX;
+          const baseCenterX = (baseStartX + baseEndX) / 2;
+          const rubyChars = toChars(span.ruby);
+          const rubyMetrics = rubyChars.map((rc) => ctx.getGlyph(rc));
+          const rubyTotalW = rubyMetrics.reduce(
+            (sum, m) => sum + m.advanceWidth * rubyEmScale,
+            0,
+          );
+          let rx = baseCenterX - rubyTotalW / 2;
+          const rubyBaselineY =
+            matching[0]!.baselineY - ascentPage - style.size * 0.35;
+
+          rubyChars.forEach((rc, rIdx) => {
+            const rm = rubyMetrics[rIdx]!;
+            glyphs.push({
+              char: rc,
+              pathD: rm.pathD,
+              x: rx,
+              y: rubyBaselineY,
+              emScale: rubyEmScale,
+              rotationDeg: 0,
+              centerX: rm.advanceWidth / 2,
+              centerY: (provider.ascent + provider.descent) / 2,
+              isRuby: true,
+            });
+            rx += rm.advanceWidth * rubyEmScale;
+          });
+
+          hasRuby = true;
+          rubyMinX = Math.min(rubyMinX, baseCenterX - rubyTotalW / 2);
+          rubyMaxX = Math.max(rubyMaxX, baseCenterX + rubyTotalW / 2);
+          rubyMinY = Math.min(rubyMinY, rubyBaselineY - rubySize);
+          rubyMaxY = Math.max(rubyMaxY, rubyBaselineY);
+        }
+      }
+    }
   });
 
-  const ascentPage = provider.ascent * ctx.emScale;
-  const descentPage = provider.descent * ctx.emScale; // 通常は負
   const blockTop = -ascentPage;
   const blockBottom = (allLines.length - 1) * lineHeight - descentPage;
   const centerX = blockWidth / 2;
@@ -471,13 +676,18 @@ function layoutHorizontal(
     y: glyph.y - centerY,
   }));
 
+  const bboxMinX = hasRuby ? Math.min(0, rubyMinX) : 0;
+  const bboxMaxX = hasRuby ? Math.max(blockWidth, rubyMaxX) : blockWidth;
+  const bboxMinY = hasRuby ? Math.min(blockTop, rubyMinY) : blockTop;
+  const bboxMaxY = hasRuby ? Math.max(blockBottom, rubyMaxY) : blockBottom;
+
   return {
     glyphs: centeredGlyphs,
     bbox: {
-      minX: -centerX,
-      minY: blockTop - centerY,
-      maxX: blockWidth - centerX,
-      maxY: blockBottom - centerY,
+      minX: bboxMinX - centerX,
+      minY: bboxMinY - centerY,
+      maxX: bboxMaxX - centerX,
+      maxY: bboxMaxY - centerY,
     },
     lineCount: allLines.length,
   };
@@ -491,52 +701,97 @@ function layoutVertical(
 ): TextLayoutResult {
   const columnPitch = style.size * ctx.lineSpacing;
   const paragraphs = text.split("\n");
-  const allColumns: string[][] = [];
-  for (const paragraph of paragraphs) {
-    const chars = toChars(paragraph);
-    const cells: string[] = [];
+  const allColumns: LayoutCell[][] = [];
+  const paragraphSpans: RubySpan[][] = [];
+
+  paragraphs.forEach((paragraph, paragraphIndex) => {
+    const extracted = extractParagraphRubySpans(paragraph);
+    paragraphSpans.push(extracted.spans);
+    const chars = toChars(extracted.plainText);
+    const cells: LayoutCell[] = [];
     for (let index = 0; index < chars.length;) {
       const tail = chars.slice(index).join("");
       const asciiRun = tail.match(/^[0-9A-Za-z%.!?]+/)?.[0];
       if (asciiRun && Array.from(asciiRun).length > 3) {
-        cells.push(...Array.from(asciiRun));
-        index += Array.from(asciiRun).length;
+        const runChars = Array.from(asciiRun);
+        runChars.forEach((rc, offset) => {
+          cells.push({
+            text: rc,
+            paragraphIndex,
+            charStart: index + offset,
+            charEnd: index + offset + 1,
+          });
+        });
+        index += runChars.length;
         continue;
       }
       if (asciiRun && Array.from(asciiRun).length <= 3) {
-        cells.push(asciiRun);
-        index += Array.from(asciiRun).length;
+        const runLen = Array.from(asciiRun).length;
+        cells.push({
+          text: asciiRun,
+          paragraphIndex,
+          charStart: index,
+          charEnd: index + runLen,
+        });
+        index += runLen;
       } else if (
         (chars[index] === "！" || chars[index] === "？") &&
         (chars[index + 1] === "！" || chars[index + 1] === "？")
       ) {
-        cells.push(chars[index]! + chars[index + 1]!);
+        cells.push({
+          text: chars[index]! + chars[index + 1]!,
+          paragraphIndex,
+          charStart: index,
+          charEnd: index + 2,
+        });
         index += 2;
       } else {
-        cells.push(chars[index]!);
+        cells.push({
+          text: chars[index]!,
+          paragraphIndex,
+          charStart: index,
+          charEnd: index + 1,
+        });
         index += 1;
       }
     }
-    const measureAdvance = (ch: string) => {
-      if (Array.from(ch).length > 1)
+    const measureAdvance = (cell: LayoutCell) => {
+      if (Array.from(cell.text).length > 1)
         return provider.unitsPerEm * ctx.emScale * ctx.letterSpacing;
-      const glyph = ctx.getGlyph(ch);
+      const glyph = ctx.getGlyph(cell.text);
       const base = glyph.vertPathD
         ? glyph.vertAdvance || provider.unitsPerEm
         : provider.unitsPerEm;
       return base * ctx.emScale * ctx.letterSpacing;
     };
-    allColumns.push(...wrapParagraph(cells, measureAdvance, ctx.maxWidth));
-  }
+    allColumns.push(...wrapCells(cells, measureAdvance, ctx.maxWidth));
+  });
 
   const colHeights: number[] = [];
   const rawGlyphsByCol: PositionedGlyph[][] = [];
+  const placedCellRangesByCol: Array<
+    Array<{
+      cell: LayoutCell;
+      topY: number;
+      bottomY: number;
+      colCenterX: number;
+    }>
+  > = [];
+
   allColumns.forEach((col, colIndex) => {
     let cursorY = 0;
     // 列は右→左に進む(第0列が最も右)。
     const colCenterX = -colIndex * columnPitch;
     const colGlyphs: PositionedGlyph[] = [];
-    for (const ch of col) {
+    const placedCells: Array<{
+      cell: LayoutCell;
+      topY: number;
+      bottomY: number;
+      colCenterX: number;
+    }> = [];
+
+    for (const cell of col) {
+      const ch = cell.text;
       const run = Array.from(ch);
       if (run.length > 1) {
         const metrics = run.map((char) => ctx.getGlyph(char));
@@ -549,6 +804,8 @@ function layoutVertical(
           provider.unitsPerEm / Math.max(1, totalAdvance),
         );
         let localX = (-totalAdvance * scaleX * ctx.emScale) / 2;
+        const cellAdvance =
+          provider.unitsPerEm * ctx.emScale * ctx.letterSpacing;
         const cellCenterY = cursorY + style.size / 2;
         metrics.forEach((glyph, index) => {
           colGlyphs.push({
@@ -566,7 +823,13 @@ function layoutVertical(
           });
           localX += glyph.advanceWidth * scaleX * ctx.emScale;
         });
-        cursorY += provider.unitsPerEm * ctx.emScale * ctx.letterSpacing;
+        placedCells.push({
+          cell,
+          topY: cursorY,
+          bottomY: cursorY + cellAdvance,
+          colCenterX,
+        });
+        cursorY += cellAdvance;
         continue;
       }
       const glyph = ctx.getGlyph(ch);
@@ -577,8 +840,6 @@ function layoutVertical(
       const advancePage = baseAdvance * ctx.emScale * ctx.letterSpacing;
       const centerX = glyph.advanceWidth / 2;
       const centerY = (provider.ascent + provider.descent) / 2;
-      // グリフをセル(幅=columnPitch相当、高さ=advancePage)の中心に置く。回転はこの中心軸まわりに掛かるので
-      // 90°回転してもセルからはみ出さない(センタリング後に回すため)。
       let originX = colCenterX - centerX * ctx.emScale;
       let originY = cursorY + advancePage / 2 + centerY * ctx.emScale;
       let rotationDeg = 0;
@@ -604,18 +865,99 @@ function layoutVertical(
         centerX,
         centerY,
       });
+      placedCells.push({
+        cell,
+        topY: cursorY,
+        bottomY: cursorY + advancePage,
+        colCenterX,
+      });
       cursorY += advancePage;
     }
     colHeights.push(cursorY);
     rawGlyphsByCol.push(colGlyphs);
+    placedCellRangesByCol.push(placedCells);
   });
 
   const blockHeight = colHeights.length ? Math.max(0, ...colHeights) : 0;
   const glyphs: PositionedGlyph[] = [];
+  const rubyEmScale = ctx.emScale * RUBY_SCALE;
+  const rubySize = style.size * RUBY_SCALE;
+  let rubyMinX = Number.POSITIVE_INFINITY;
+  let rubyMaxX = Number.NEGATIVE_INFINITY;
+  let rubyMinY = Number.POSITIVE_INFINITY;
+  let rubyMaxY = Number.NEGATIVE_INFINITY;
+  let hasRuby = false;
+
   rawGlyphsByCol.forEach((colGlyphs, colIndex) => {
     const shiftY = alignShift(ctx.align, colHeights[colIndex]!, blockHeight);
     for (const glyph of colGlyphs) {
       glyphs.push({ ...glyph, y: glyph.y + shiftY });
+    }
+
+    const placedCells = placedCellRangesByCol[colIndex] ?? [];
+    const spansSeenInCol = new Set<string>();
+    for (const entry of placedCells) {
+      const spans = paragraphSpans[entry.cell.paragraphIndex];
+      if (!spans || spans.length === 0) continue;
+      for (let spanIdx = 0; spanIdx < spans.length; spanIdx += 1) {
+        const span = spans[spanIdx]!;
+        if (
+          entry.cell.charStart < span.end &&
+          entry.cell.charEnd > span.start
+        ) {
+          const spanKey = `${entry.cell.paragraphIndex}:${spanIdx}`;
+          if (spansSeenInCol.has(spanKey)) continue;
+          spansSeenInCol.add(spanKey);
+
+          const matching = placedCells.filter(
+            (c) =>
+              c.cell.paragraphIndex === entry.cell.paragraphIndex &&
+              c.cell.charStart < span.end &&
+              c.cell.charEnd > span.start,
+          );
+          if (matching.length === 0) continue;
+          const baseTopY = matching[0]!.topY + shiftY;
+          const baseBottomY = matching[matching.length - 1]!.bottomY + shiftY;
+          const baseCenterY = (baseTopY + baseBottomY) / 2;
+          const rubyColCenterX = matching[0]!.colCenterX + style.size * 0.75;
+          const rubyChars = toChars(span.ruby);
+          const rubyStep = provider.unitsPerEm * rubyEmScale;
+          const rubyTotalH = rubyChars.length * rubyStep;
+          let ry = baseCenterY - rubyTotalH / 2;
+
+          for (const rc of rubyChars) {
+            const rm = ctx.getGlyph(rc);
+            const useVert = Boolean(rm.vertPathD);
+            const rCenterX = rm.advanceWidth / 2;
+            const rCenterY = (provider.ascent + provider.descent) / 2;
+            let rRotation = 0;
+            let rPathD = rm.pathD;
+            if (useVert) {
+              rPathD = rm.vertPathD!;
+            } else if (ROTATE_90_CHARS.has(rc)) {
+              rRotation = 90;
+            }
+            glyphs.push({
+              char: rc,
+              pathD: rPathD,
+              x: rubyColCenterX - rCenterX * rubyEmScale,
+              y: ry + rubyStep / 2 + rCenterY * rubyEmScale,
+              emScale: rubyEmScale,
+              rotationDeg: rRotation,
+              centerX: rCenterX,
+              centerY: rCenterY,
+              isRuby: true,
+            });
+            ry += rubyStep;
+          }
+
+          hasRuby = true;
+          rubyMinX = Math.min(rubyMinX, rubyColCenterX - rubySize / 2);
+          rubyMaxX = Math.max(rubyMaxX, rubyColCenterX + rubySize / 2);
+          rubyMinY = Math.min(rubyMinY, baseCenterY - rubyTotalH / 2);
+          rubyMaxY = Math.max(rubyMaxY, baseCenterY + rubyTotalH / 2);
+        }
+      }
     }
   });
 
@@ -632,20 +974,25 @@ function layoutVertical(
     y: glyph.y - centerY,
   }));
 
+  const bboxMinX = hasRuby ? Math.min(minX, rubyMinX) : minX;
+  const bboxMaxX = hasRuby ? Math.max(maxX, rubyMaxX) : maxX;
+  const bboxMinY = hasRuby ? Math.min(minY, rubyMinY) : minY;
+  const bboxMaxY = hasRuby ? Math.max(maxY, rubyMaxY) : maxY;
+
   return {
     glyphs: centeredGlyphs,
     bbox: {
-      minX: minX - centerX,
-      minY: minY - centerY,
-      maxX: maxX - centerX,
-      maxY: maxY - centerY,
+      minX: bboxMinX - centerX,
+      minY: bboxMinY - centerY,
+      maxX: bboxMaxX - centerX,
+      maxY: bboxMaxY - centerY,
     },
     lineCount: numCols,
   };
 }
 
 /**
- * テキストをレイアウトする(横書き/縦書き・折り返し・禁則・約物回転/オフセットを含む)。
+ * テキストをレイアウトする(横書き/縦書き・折り返し・禁則・約物回転/オフセット・ルビ・縦中横を含む)。
  * `provider` は実フォント(`src/server/fonts.ts`)またはテスト用の偽 provider。
  */
 export function layoutText(

@@ -1095,3 +1095,79 @@ test("estimateTextObjectSize: 短文は maxWidth まで膨らまない(走行長
     `short text should not occupy full maxWidth, got ${short.x}`,
   );
 });
+
+test("orderPanelsByReadingDirection: 再帰 XY カットにより右縦通し大ゴマは RTL 先頭(#1)、左縦通し大ゴマは RTL 末尾になる", () => {
+  const rightHeroLayout = [
+    rectPanel("left-top", 2, [0.04, 0.04, 0.53, 0.46]),
+    rectPanel("left-mid", 3, [0.04, 0.48, 0.53, 0.9]),
+    rectPanel("left-bot", 4, [0.04, 0.92, 0.53, 1.37]),
+    rectPanel("hero-right", 1, [0.55, 0.04, 0.96, 1.37]),
+  ];
+  assert.deepEqual(
+    orderPanelsByReadingDirection(rightHeroLayout, "rtl").map((p) => p.id),
+    ["hero-right", "left-top", "left-mid", "left-bot"],
+  );
+
+  const leftHeroLayout = [
+    rectPanel("hero-left", 4, [0.04, 0.04, 0.45, 1.37]),
+    rectPanel("right-top", 1, [0.47, 0.04, 0.96, 0.46]),
+    rectPanel("right-mid", 2, [0.47, 0.48, 0.96, 0.9]),
+    rectPanel("right-bot", 3, [0.47, 0.92, 0.96, 1.37]),
+  ];
+  assert.deepEqual(
+    orderPanelsByReadingDirection(leftHeroLayout, "rtl").map((p) => p.id),
+    ["right-top", "right-mid", "right-bot", "hero-left"],
+  );
+});
+
+test("runDialogueAutoLayout: RTL の複数吹き出しは右→左の順で配置され、preferredPanelId 付きの narration は該当コマ内に収まる", () => {
+  const layout: PageLayout = {
+    version: 1,
+    page: { aspectRatio: [1, 1.4142], height: 1.4142 },
+    readingDirection: "rtl",
+    panels: [rectPanel("wide_panel", 1, [0.04, 0.04, 0.96, 0.65])],
+  };
+  const res = runDialogueAutoLayout({
+    layout,
+    existingObjects: [],
+    seed: 1,
+    items: [
+      item({
+        placementId: "b1",
+        lineId: "l1",
+        orderIndex: 1,
+        text: "最初の発話",
+        preferredPanelId: "wide_panel",
+        size: { x: 0.14, y: 0.2 },
+      }),
+      item({
+        placementId: "b2",
+        lineId: "l2",
+        orderIndex: 2,
+        text: "二番目の発話",
+        speakerLabel: "花子",
+        preferredPanelId: "wide_panel",
+        size: { x: 0.14, y: 0.2 },
+      }),
+      item({
+        placementId: "cap1",
+        lineId: "l3",
+        orderIndex: 3,
+        text: "コマ内ナレーション",
+        semanticKind: "narration",
+        balloonStyle: "caption",
+        preferredPanelId: "wide_panel",
+        size: { x: 0.14, y: 0.2 },
+      }),
+    ],
+  });
+  assert.equal(res.unplacedPlacementIds.length, 0);
+  const pos1 = res.objects[0]!.position;
+  const pos2 = res.objects[1]!.position;
+  assert.ok(
+    pos1.x >= pos2.x,
+    `RTL 1st balloon (${pos1.x}) should sit right of 2nd balloon (${pos2.x})`,
+  );
+  assert.equal(res.assignments[2]!.panelId, "wide_panel");
+  assert.ok(res.objects[2]!.position.y <= 0.65);
+});

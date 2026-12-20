@@ -173,4 +173,56 @@ describe("parseFountain", () => {
     assert.equal(doc.scenes.length, 1);
     assert.equal(doc.scenes[0]!.heading, "");
   });
+
+  test("寛容モード: 括弧で始まるモニター表示・記号行を話者と誤認しない", () => {
+    const { doc, warnings } = parseFountain(
+      [
+        "INT. 白い機体・コックピット - 同時刻",
+        "",
+        "《生命維持限界》",
+        "《同期率 98.7%》",
+        "《帰還経路 消失》",
+        "",
+        "太郎（通信）",
+        "聞こえるか？",
+      ].join("\n"),
+    );
+    assert.equal(warnings.length, 0);
+    const elements = doc.scenes[0]!.elements;
+    assert.equal(elements[0]?.type, "action");
+    assert.equal(
+      (elements[0] as { text: string }).text,
+      "《生命維持限界》\n《同期率 98.7%》\n《帰還経路 消失》",
+    );
+    assert.equal(elements[1]?.type, "dialogue");
+    assert.equal((elements[1] as { speaker: string }).speaker, "太郎（通信）");
+  });
+
+  test("ALICE_REBOOT_E01.fountain のモニター表記を話者と誤認せず全話者を正確に抽出する", async () => {
+    const source = await Bun.file(
+      new URL(
+        "../../fixtures/scripts/ALICE_REBOOT_E01.fountain",
+        import.meta.url,
+      ),
+    ).text();
+    const { doc, warnings } = parseFountain(source);
+    assert.equal(warnings.length, 0);
+    const speakers = new Set<string>();
+    for (const scene of doc.scenes) {
+      for (const el of scene.elements) {
+        if (el.type === "dialogue") {
+          speakers.add(el.speaker);
+        }
+      }
+    }
+    assert.equal(
+      [...speakers].some((s) => s.startsWith("《")),
+      false,
+    );
+    assert.ok(speakers.has("少女アリス"));
+    assert.ok(speakers.has("アリス"));
+    assert.ok(speakers.has("ミラ"));
+    assert.ok(speakers.has("カイン"));
+    assert.ok(speakers.has("赤い少女"));
+  });
 });

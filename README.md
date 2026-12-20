@@ -1,42 +1,34 @@
 # guruguru-manga
 
-エージェント主導の漫画ネーム・作画生成と、CLIP STUDIO PAINT / Photoshop での最終仕上げに特化した **Bun 1.5 純正** 漫画制作基盤です。
+エージェント主導の漫画ネーム・作画生成と、**PhotoCraft / 標準PSD互換ツール**での最終仕上げに特化した **Bun 1.5 純正** 漫画制作基盤です。
 
-設計の詳細は [`docs/ADR.md`](docs/ADR.md)（ADR-001〜008）および [`AGENTS.md`](AGENTS.md) を参照してください。
+設計の詳細は [`docs/ADR.md`](docs/ADR.md)（ADR-001〜008）および [`AGENTS.md`](AGENTS.md) を、エージェントが `.fountain` 脚本から完パケ PSD / PDF まで自走するための制作手順は [`docs/PLAYBOOK.md`](docs/PLAYBOOK.md) およびワークスペーススキル [`.agents/skills/manga-production/SKILL.md`](.agents/skills/manga-production/SKILL.md) を参照してください。
 
-## 開発・実行コマンド（Bun 1.5+）
+## 開発・実行コマンド（Bun 1.5+ / Rust）
 
 ```powershell
 bun install
-bun run dev        # Bun.serve 開発サーバー起動 (http://127.0.0.1:5180)
-bun run cli --help # エージェント CLI 実行
+cargo build --release --manifest-path native/manga-compositor/Cargo.toml
+cargo test --manifest-path native/manga-compositor/Cargo.toml
+bun run dev          # Bun.serve 開発サーバー起動 (http://127.0.0.1:5180)
+bun run cli workflow # 脚本→5層PSD完パケまでの標準制作フロー表示（ソース読解不要）
+bun run cli --help   # エージェント CLI サブコマンド一覧（<subcommand> --help / schema 対応）
 bun run build:cli  # bun compile --trim による単一 AOT バイナリ生成 (dist/guruguru-manga-cli.exe)
 bun run check      # Bun 1.5 内蔵 TypeScript 型チェック
-bun test           # 単体テスト + fast-check プロパティ／状態遷移テスト
+bun test           # 単体・fast-check プロパティ・並行競合・E2E テスト
 bun run lint       # Bun 1.5 内蔵 Lint
 bun run fmt:check  # Bun 1.5 内蔵 Formatter チェック
 ```
 
-## ディレクトリ構成（Phase 2 時点）
+## ディレクトリ構成
 
 - `docs/ADR.md` — 次世代アーキテクチャ設計方針（ADR-001〜008）
+- `docs/PLAYBOOK.md` — `.fountain` 脚本から 5 層 PhotoCraft PSD / PDF / PNG / セリフ出力までのエージェント制作プレイブック（`ALICE//REBOOT` 第 1 話全 22 ページ実績ベース）
+- `.agents/skills/manga-production/SKILL.md` — エージェント向け漫画制作ワークスペーススキル
 - `AGENTS.md` — コーディングエージェントおよび開発者向け構造規約
-- `fixtures/scripts/` — Fountain 脚本テストデータ（`ALICE_REBOOT_E01.fountain` および軽量コールドオープン抜粋）
-- `src/shared/` — DOM・DB 非依存の純粋コアロジック
-  - `specV04.ts` — SPEC v0.4 標準 JSON スキーマ（Zod）、外部 JSON5 テンプレート変換、64px キャンバス正規化、2D ポーン投影
-  - `commands.ts` — 人間 GUI・エージェント CLI 共通の楽観ロック付き Command API プロトコル
-  - `domain.ts` — `PanelSlot` / `ReferenceSlot`、`Revision` 非劣化ロールバック、キャスト Tier ゲート、`StorySection` 10 枚参照コンパイラ
-  - `fountain.ts` — 日本語対応 Fountain 脚本パーサ
-  - `pageLayout.ts` / `layoutPresets.ts` / `layoutFeatures.ts` / `layoutMatcher.ts` — 等方座標系ページレイアウト・プリセット・特徴量検索
-  - `panelShapeEdit.ts` / `panelBezier.ts` / `nameLayoutEdit.ts` — 多角形コマ変形・直線分割・共有ガター／ジャンクション編集
-  - `pageObjects.ts` / `balloonShape.ts` / `balloonTailAim.ts` / `textLayout.ts` / `textSvg.ts` / `dialogueAutoLayout.ts` — 縦書き組版・吹き出し SVG 生成・決定的自動配置ソルバー
-- `src/server/`
-  - `db.ts` — ハイブリッド `bun:sqlite` ストア（`projects`, `story_sections`, `pages.spec_json` + `version`, `slots`, `revisions`, `command_log`, `app_settings`）
-  - `commandEngine.ts` — CAS 楽観ロック・幾何/非対称プリフライト検証・`Bun.diff` 差分監査ログ付き Command 実行エンジン & SSE バス
-  - `archive.ts` — `Bun.Archive` ZIP 出力とパストラバーサル拒否・展開サイズ上限検証付きインポータ
-  - `previewRenderer.ts` — `render-preview` プレビュー PNG/SVG 生成（`native/manga-compositor` サブプロセス連携 + `Bun.Image` ネイティブワイヤーフレーム／サムネイル生成）
-  - `server.ts` / `main.ts` — `Bun.serve({ routes })` 配信サーバー
-  - `fonts.ts` — `fontkit` システム／ユーザーフォント走査・漫画用フォント優先解決
-  - `providers/` — ComfyUI 固定 4 グラフ用 `ImageGenerationProvider`・プラガブル `DecisionProvider` 契約と `fakeProvider`
-- `src/cli/`
-  - `agentCli.ts` — 共通 Command API クライアント CLI（`bun compile --trim` 単一実行ファイル化対応、外部設定・パス明示注入）
+- `workflows/` — カスタムノード非依存の ComfyUI 固定 4 グラフテンプレート（`flux3_bbox_gen`, `flux3_inpaint`, `sam3_detect`, `birefnet_cutout`）
+- `native/manga-compositor/` — Rust CLI ネイティブ合成・5 層標準 PSD（350/600dpi）・マスク積集合／膨張演算・SFX 白フチ加工・`proptest`・`psd` 読み戻し・`photocraft-cli` ラウンドトリップテスト
+- `src/shared/` — DOM・DB 非依存の純粋コアロジック（SPEC v0.4、Command API スキーマ、Slot/Revision/Cast Tier ゲート、Fountain パーサ、幾何・組版・ルビ・縦中横・読み順セリフ出力）
+- `src/client/` — フレームワークレス TypeScript UI（Passive View ＋ Chain of Responsibility ＋ 純粋関数 Root HSM Mediator ＋ SSE ペンディングキュー ＋ `fast-check` テスト）
+- `src/server/` — ハイブリッド `bun:sqlite` ストア、CAS 楽観ロック CommandEngine、`Bun.serve({ routes })` サーバー、`ComfyImageProvider`、プラガブル `DecisionProvider`（`gemini-decision-2` / `jev-1.16.0` / `--compare`）、`SAM3` 自動修復ループ、5 層 PSD / PNG / PDF / セリフ `.txt`・`.json` エクスポート
+- `src/cli/agentCli.ts` — 共通 Command API クライアント CLI（`bun compile --trim` 単一実行ファイル化対応）
