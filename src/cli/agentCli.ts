@@ -19,6 +19,7 @@ import {
   type CastTier,
   type ReferenceRole,
 } from "../shared/domain";
+import { extractLayoutFeatures } from "../shared/layoutFeatures";
 import {
   describeScriptMangaLayouts,
   emphasizedSlotForLayout,
@@ -28,6 +29,14 @@ import {
 } from "../shared/layoutPresets";
 import { MANGA_VISUAL_SCALES } from "../shared/mangaTypes";
 import { panelBounds } from "../shared/pageLayout";
+import {
+  SFX_HALO_STYLES,
+  SFX_ORIENTATIONS,
+  SFX_STYLES,
+  type SfxHaloStyle,
+  type SfxOrientation,
+  type SfxStyle,
+} from "../shared/sfxStyle";
 import {
   CAMERA_ELEVATIONS,
   PROTRUSION_EDGES,
@@ -185,6 +194,7 @@ interface LayoutCatalogEntry {
   figureSlotOrder: number | null;
   hasBleed: boolean;
   areaShares: number[];
+  slotAspectRatios: number[];
 }
 
 function buildLayoutCatalogSpec(): {
@@ -216,6 +226,11 @@ function buildLayoutCatalogSpec(): {
       const areaShares = (layoutAreaProfile(desc.id) ?? []).map((share) =>
         Number(share.toFixed(3)),
       );
+      const slotAspectRatios = preset
+        ? extractLayoutFeatures(desc.id, preset.layout).slots.map(
+            (slot) => slot.aspectRatio,
+          )
+        : [];
       return {
         id: desc.id,
         name: preset?.name ?? desc.id,
@@ -225,6 +240,7 @@ function buildLayoutCatalogSpec(): {
         figureSlotOrder: desc.figureSlot ?? null,
         hasBleed,
         areaShares,
+        slotAspectRatios,
       };
     });
   }
@@ -322,18 +338,22 @@ const WORKFLOW_SPEC = {
       min: 0.012,
       max: 0.2,
       shrinkRetrySequence: [0.0185, 0.016, 0.014, 0.012] as const,
-      tip: "If outcome.unplacedBalloonIds is non-empty, shrink fontSize step-by-step down to 0.012, split long dialogue into two balloons, move nearby SFX out of corners, or pick a taller preset via match-layouts.",
+      tip: "If outcome.unplacedBalloonIds is non-empty, shrink fontSize step-by-step down to 0.012 (for dense 3-balloon panels, also equalize sibling balloons in that panel to 0.016), split long dialogue into two balloons, move nearby SFX out of corners, or pick a taller preset via match-layouts.",
     },
     rubyNotation:
-      "Use ｜親文字《ルビ》 (e.g. ｜白いウサギ《ホワイト・ラビット》). fontkit renders ruby automatically in PNG/PDF/PSD.",
-    sfxBeforeBalloonsRule:
-      "Always run upsert-sfx before auto-balloons so the balloon solver automatically adds SFX bounding boxes to avoidZones.",
+      "Use ｜親文字《ルビ》 (explicit pipe supports any ruby) or 漢字《かな》 (implicit Han ruby matches kana only, so codenames like 企業連合《AEGIS》 and 機動兵器《WHITE RABBIT》 stay literal).",
+    sfxCoordinateRule:
+      "Always run upsert-sfx before auto-balloons so the balloon solver automatically avoids SFX boxes. --panel-center uses panel-relative [0..1], while --size <w,h> uses page-width normalized units (e.g. 0.24,0.10) and is auto-clamped inside the owning panel.",
     protrusionBreakoutRule:
-      "Call set-protrusion first, then place a StagePawn with --allow-breakout and --panel-bbox extending past 0 or 1 along allowedEdges (e.g. ry1=-0.10 for top breakout).",
+      'Pass protrusionEdges (e.g. ["top", "right"]) in match-layouts demands so slots with interior clearance win. Call set-protrusion first with --margin large enough to fit the breakout (e.g. 0.10..0.14 when pawn ry1=-0.16), then place a StagePawn with --allow-breakout.',
     backgroundAnchorKeyRule:
-      'Bind StorySection --bg-anchors with key "establishing=<bgSlotId>" (the default fallback viewTag key) plus any extra viewTag keys.',
+      'Bind StorySection --bg-anchors with key "establishing=<bgSlotId>" (the default fallback viewTag key). Use --view-tag on update-panel for camera angle/background anchor lookup ("establishing", "reverse", etc.), and put beat action details in pawn --pose notes.',
+    speakerBindingRule:
+      "For registered cast speakers set both speakerCastId and localized speakerLabel; for unregistered/off-screen voices (radio, PA, narrator), omit speakerCastId (or set null) and set speakerLabel so reading-order dialogue exports retain the speaker prefix.",
+    variantAppearanceSyntax:
+      'In upsert-cast --prompt, put shared invariant traits before the first semicolon and variant-specific outfits after labeled semicolons (e.g. "silver bob hair, violet eyes; young_pilot: white lunar plugsuit and helmet; courier: bare-headed, dark leather jacket").',
     panelIdAliasRule:
-      "In auto-balloons JSON items, both panelId and preferredPanelId are accepted (preferredPanelId takes precedence if both are set). Optional preferredCenter: [x, y] hints narration/footer placement.",
+      "In auto-balloons JSON items, both panelId and preferredPanelId are accepted (preferredPanelId takes precedence if both are set). Optional preferredCenter: [x, y] hints narration/footer placement. Persisted SAM3 detectedFaceAvoidZones and pawn upper-head zones are merged automatically.",
   },
   layoutCatalog: buildLayoutCatalogSpec(),
   castTierGate: {
@@ -585,6 +605,59 @@ const COMMAND_SCHEMA_EXAMPLES: Record<string, Record<string, unknown>> = {
     storySectionId: "sec_cockpit",
     presetId: "builtin:three-bleed-hero-top",
   },
+  "reorder-pages": {
+    type: "reorder-pages",
+    projectId: "my_ep01",
+    orderedPageIds: ["p02", "p01"],
+  },
+  "delete-page": {
+    type: "delete-page",
+    projectId: "my_ep01",
+    pageId: "p02",
+  },
+  "add-feedback-pin": {
+    type: "add-feedback-pin",
+    projectId: "my_ep01",
+    pageId: "p01",
+    expectedVersion: 1,
+    panelId: "hero-bleed",
+    pin: {
+      id: "pin_1",
+      position: [0.52, 0.34],
+      region: [0.42, 0.25, 0.62, 0.43],
+      targetNoun: "hand",
+      instruction: "Fix hand fingers count",
+      resolved: false,
+    },
+  },
+  "update-feedback-pin": {
+    type: "update-feedback-pin",
+    projectId: "my_ep01",
+    pageId: "p01",
+    expectedVersion: 2,
+    panelId: "hero-bleed",
+    pinId: "pin_1",
+    instruction: "Fix right hand fingers",
+    targetNoun: "hand",
+    resolved: false,
+  },
+  "resolve-feedback-pin": {
+    type: "resolve-feedback-pin",
+    projectId: "my_ep01",
+    pageId: "p01",
+    expectedVersion: 3,
+    panelId: "hero-bleed",
+    pinId: "pin_1",
+    resolved: true,
+  },
+  "remove-feedback-pin": {
+    type: "remove-feedback-pin",
+    projectId: "my_ep01",
+    pageId: "p01",
+    expectedVersion: 4,
+    panelId: "hero-bleed",
+    pinId: "pin_1",
+  },
   "update-panel-attributes": {
     type: "update-panel-attributes",
     projectId: "my_ep01",
@@ -712,27 +785,33 @@ const SUBCOMMAND_HELP: Record<string, string> = {
     "Usage:",
     "  guruguru-manga-cli match-layouts (--json <demandsJson> | --file <path>) [--previous <presetId>] [--recent <id1,id2>] [--count <n>]",
     "JSON format (array of demands or object { demands, previousLayoutId?, recentLayoutIds?, count? }):",
-    '  [{"visualScale":"large","totalCharacters":28,"balloonCount":2},{"visualScale":"medium","totalCharacters":14,"balloonCount":1}]',
-    'visualScale enum: small | medium | large | splash (optional requiredRole: "figure")',
+    '  [{"visualScale":"large","totalCharacters":28,"balloonCount":2,"protrusionEdges":["top"]},{"visualScale":"medium","totalCharacters":14,"balloonCount":1}]',
+    'visualScale enum: small | medium | large | splash (optional requiredRole: "figure", optional protrusionEdges: ["top"|"right"|"bottom"|"left"])',
+  ].join("\n"),
+  "create-project": [
+    "create-project — Create a new manga project and optionally import a .fountain script.",
+    "Usage:",
+    '  guruguru-manga-cli create-project --id <projectId> --title "<title>" [--script <fountainPath>] [--dir rtl|ltr] [--aspect 182x257] [--compact]',
   ].join("\n"),
   "upsert-cast": [
     "upsert-cast — Create or update a cast definition in a project.",
     "Usage:",
-    '  guruguru-manga-cli upsert-cast --project <id> --id <castId> --name <name> --tier <principal|supporting|mob> --prompt "<appearancePrompt>"',
+    '  guruguru-manga-cli upsert-cast --project <id> --id <castId> --name <name> --tier <principal|supporting|mob> --prompt "<base traits; variant1: outfit1; variant2: outfit2>" [--compact]',
   ].join("\n"),
   "prepare-references": [
     "prepare-references — Create and approve ReferenceSlots via Command API to satisfy ADR-006 Cast Tier Gate or background/prop/style anchors.",
     "Usage:",
-    "  guruguru-manga-cli prepare-references --project <id> --cast <castId> [--variant <v>] [--provider fake|comfy]",
+    "  guruguru-manga-cli prepare-references --project <id> --cast <castId> [--variant <v>] [--roles <r1,r2>] [--prompt <extraVariantPrompt>] [--provider fake|comfy]",
     "  guruguru-manga-cli prepare-references --project <id> --role <role> [--cast <castId>] [--variant <v>] [--tag <tag>] [--prompt <text>] [--image <pngPath>] [--provider fake|comfy]",
     "Roles: front_face | full_body | turnaround_front | turnaround_side | turnaround_back | expressions | background_anchor | prop | style",
-    "Note: Omitting --role with --cast auto-expands all 6 required roles for principal or full_body for supporting.",
+    "Note: Omitting --role with --cast auto-expands all 6 required roles for principal or full_body for supporting. Passing --prompt with --cast appends variant details inside each role's studio framing.",
   ].join("\n"),
   "upsert-section": [
-    "upsert-section — Register or update a StorySection consistency memory (location, time, costume variants, background anchors, props, style).",
+    "upsert-section — Register or full-overwrite a StorySection consistency memory (location, time, costume variants, background anchors, props, style).",
     "Usage:",
-    '  guruguru-manga-cli upsert-section --project <id> --id <secId> --title <title> [--location <loc>] [--time <time>] [--order <n>] [--cast-variants "alice=courier,kain=base"] [--bg-anchors "establishing=rslot_1"] [--props "rslot_p1,rslot_p2"] [--style-slot <slotId>]',
-    "  guruguru-manga-cli upsert-section --project <id> --file <sectionJsonPath>",
+    '  guruguru-manga-cli upsert-section --project <id> --id <secId> --title <title> [--location <loc>] [--time <time>] [--order <n>] [--cast-variants "alice=courier,kain=base"] [--bg-anchors "establishing=rslot_1"] [--props "rslot_p1,rslot_p2"] [--style-slot <slotId>] [--compact]',
+    "  guruguru-manga-cli upsert-section --project <id> --file <sectionJsonPath> [--compact]",
+    "Note: Updating an existing section ID performs a full overwrite of fields; always pass all desired --cast-variants, --bg-anchors, --props, and --style-slot values.",
   ].join("\n"),
   "create-page": [
     "create-page — Create a new page using a builtin preset, external JSON5 template, or default 3-panel layout.",
@@ -790,9 +869,51 @@ const SUBCOMMAND_HELP: Record<string, string> = {
     "Panel binding: accepts panelId or preferredPanelId (preferredPanelId wins if both set); optional preferredCenter: [x, y].",
   ].join("\n"),
   "upsert-sfx": [
-    "upsert-sfx — Place or update a 2-stage SFX item on a page.",
+    "upsert-sfx — Place or update a 2-stage SFX item on a page (panel-bound SFX are auto-clamped inside parent panel bounds).",
     "Usage:",
     "  guruguru-manga-cli upsert-sfx --project <id> --page <pageId> --expected-version <v> --id <sfxId> --text <text> (--center <x,y> | --panel <panelId> --panel-center <rx,ry>) --size <w,h> [--stage draft|clean] [--panel <panelId>] [--rotation <deg>]",
+    "Note: --panel-center is panel-relative [0..1]; --size <w,h> is in page-width normalized units (e.g. 0.24,0.10).",
+  ].join("\n"),
+  "get-page": [
+    "get-page — Fetch current page SPEC v0.4, optimistic-lock version, and persisted SAM3 storedFaceAvoidZones.",
+    "Usage:",
+    "  guruguru-manga-cli get-page --project <id> --page <pageId> [--compact]",
+  ].join("\n"),
+  "generate-panel": [
+    "generate-panel — Compile 10-ref StorySection plan, generate panel art via ComfyUI/fake, run Decision API audit + SAM3 auto-repair loop, and persist detectedFaceAvoidZones.",
+    "Usage:",
+    "  guruguru-manga-cli generate-panel --project <id> --page <pageId> --panel <panelId> [--decision-model gemini-decision-2|jev-1.16.0] [--compare] [--candidates <n>] [--seed <n>] [--provider fake|comfy]",
+    "Note: Real GPU generation uses --provider comfy (ComfyUI default http://127.0.0.1:8188). OpenRouter jev-1.16.0 is auto-selected when OPENROUTER_API_KEY is configured.",
+  ].join("\n"),
+  "rescue-inpaint": [
+    "rescue-inpaint — Run localized FLUX 3 inpaint on an existing panel using a user/agent rescue mask PNG, with re-audit and non-degradation rollback.",
+    "Usage:",
+    "  guruguru-manga-cli rescue-inpaint --project <id> --page <pageId> --panel <panelId> --mask <pngPath> --instruction <text> [--decision-model gemini-decision-2|jev-1.16.0] [--provider fake|comfy]",
+  ].join("\n"),
+  "render-sfx": [
+    "render-sfx — Render a placed SFX item into a transparent RGBA PNG with white halo (draft: fontkit+Rust, clean: FLUX 3 stylization + Rust alpha/halo).",
+    "Usage:",
+    "  guruguru-manga-cli render-sfx --project <id> --page <pageId> --sfx <sfxId> [--stage draft|clean] [--seed <n>] [--provider fake|comfy]",
+  ].join("\n"),
+  "render-preview": [
+    "render-preview — Render a spatial QA preview PNG with blue panel reading-order badges (#1..#N), amber balloon badges (1..M), pawns, balloons, and SFX.",
+    "Usage:",
+    "  guruguru-manga-cli render-preview --project <id> --page <pageId> --out <pngPath> [--width <px>]",
+  ].join("\n"),
+  "export-png": [
+    "export-png — Export a clean reader-facing 5-layer composited PNG (zero debug wireframes; runs BiRefNet/SAM3 cutout for protrusions).",
+    "Usage:",
+    "  guruguru-manga-cli export-png --project <id> --page <pageId> --out <pngPath> [--width <px>] [--tone color|grayscale|halftone] [--provider fake|comfy]",
+  ].join("\n"),
+  "export-psd": [
+    "export-psd — Export a PhotoCraft-compatible 5-layer standard PSD (Texts, Balloons, SFX_and_Figures, Panel_Frames, Panels + Paper) at 350dpi or 600dpi.",
+    "Usage:",
+    "  guruguru-manga-cli export-psd --project <id> --page <pageId> --out <psdPath> [--dpi 350|600] [--width <px>] [--tone color|grayscale|halftone] [--provider fake|comfy]",
+  ].join("\n"),
+  "export-pdf": [
+    "export-pdf — Export all pages in a project as a multi-page viewing PDF.",
+    "Usage:",
+    "  guruguru-manga-cli export-pdf --project <id> --out <pdfPath> [--width <px>] [--tone color|grayscale|halftone] [--provider fake|comfy]",
   ].join("\n"),
 };
 
@@ -841,11 +962,11 @@ function usageText(): string {
     "",
     "Generation, Audit & Deliverables:",
     "  generate-panel     --project <id> --page <pageId> --panel <panelId> [--decision-model gemini-decision-2|jev-1.16.0] [--compare] [--candidates <n>] [--provider fake|comfy]",
-    "  rescue-inpaint     --project <id> --page <pageId> --panel <panelId> --mask <pngPath> --instruction <text> [--decision-model <model>]",
+    "  rescue-inpaint     --project <id> --page <pageId> --panel <panelId> --mask <pngPath> --instruction <text> [--decision-model <model>] [--provider fake|comfy]",
     "  render-preview     --project <id> --page <pageId> --out <pngPath> [--width <px>]",
-    "  export-psd         --project <id> --page <pageId> --out <psdPath> [--dpi 350|600] [--width <px>] [--tone color|grayscale|halftone]",
-    "  export-png         --project <id> --page <pageId> --out <pngPath> [--width <px>] [--tone color|grayscale|halftone]",
-    "  export-pdf         --project <id> --out <pdfPath> [--width <px>] [--tone color|grayscale|halftone]",
+    "  export-psd         --project <id> --page <pageId> --out <psdPath> [--dpi 350|600] [--width <px>] [--tone color|grayscale|halftone] [--provider fake|comfy]",
+    "  export-png         --project <id> --page <pageId> --out <pngPath> [--width <px>] [--tone color|grayscale|halftone] [--provider fake|comfy]",
+    "  export-pdf         --project <id> --out <pdfPath> [--width <px>] [--tone color|grayscale|halftone] [--provider fake|comfy]",
     "  export-dialogue    --project <id> --format txt|json --out <path>",
     "  export-zip         --project <id> --out <zipPath>",
     "  import-zip         --in <zipPath> [--project <overrideId>]",
@@ -881,13 +1002,48 @@ async function parseJsonOrFile<T>(rawOrPath: string): Promise<T> {
   return JSON.parse(text) as T;
 }
 
+function compactBulkyJsonFields(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(compactBulkyJsonFields);
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (
+        (k === "fountainSource" || k === "diff") &&
+        typeof v === "string" &&
+        v.length > 240
+      ) {
+        out[k] = `[omitted by --compact (${v.length} chars)]`;
+      } else {
+        out[k] = compactBulkyJsonFields(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
 export async function runAgentCli(ctx: CliRunContext): Promise<number> {
-  const writeOut = ctx.stdout ?? ((s: string) => console.log(s));
+  const rawWriteOut = ctx.stdout ?? ((s: string) => console.log(s));
   const writeErr = ctx.stderr ?? ((s: string) => console.error(s));
   const env = ctx.env ?? (process.env as Record<string, string | undefined>);
 
   try {
     const { subcommand, positionals, flags } = parseArgv(ctx.argv);
+    const compactMode = flags.get("compact") === true;
+    const writeOut = (s: string) => {
+      if (!compactMode) {
+        rawWriteOut(s);
+        return;
+      }
+      try {
+        const parsed = JSON.parse(s);
+        rawWriteOut(JSON.stringify(compactBulkyJsonFields(parsed), null, 2));
+      } catch {
+        rawWriteOut(s);
+      }
+    };
     if (subcommand === "help") {
       const topic = positionals[0];
       writeOut(topic ? subcommandHelpText(topic) : usageText());
@@ -1167,20 +1323,18 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
         const projectId = requireStringFlag(flags, "project");
         const filePath = optionalStringFlag(flags, "file");
         let orderIndex = Number(optionalStringFlag(flags, "order") ?? "0");
-        let section: Extract<
+        type SectionPayload = Extract<
           MangaCommand,
           { type: "upsert-story-section" }
         >["section"];
+        let section: SectionPayload;
 
         if (filePath) {
           const parsed = JSON.parse(
             await Bun.file(resolve(filePath)).text(),
           ) as {
             orderIndex?: number;
-            section?: Extract<
-              MangaCommand,
-              { type: "upsert-story-section" }
-            >["section"];
+            section?: SectionPayload;
             id?: string;
             title?: string;
             locationTag?: string;
@@ -1188,6 +1342,8 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
             castVariants?: Record<string, string>;
             backgroundAnchors?: Record<string, string>;
             propSlotIds?: string[];
+            propSpecs?: SectionPayload["propSpecs"];
+            castConditions?: Record<string, string>;
             styleSlotId?: string | null;
           };
           if (parsed.orderIndex !== undefined) orderIndex = parsed.orderIndex;
@@ -1199,6 +1355,8 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
             castVariants: parsed.castVariants ?? {},
             backgroundAnchors: parsed.backgroundAnchors ?? {},
             propSlotIds: parsed.propSlotIds ?? [],
+            propSpecs: parsed.propSpecs ?? {},
+            castConditions: parsed.castConditions ?? {},
             styleSlotId: parsed.styleSlotId ?? null,
           };
         } else {
@@ -1219,6 +1377,13 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
                 .map((s) => s.trim())
                 .filter(Boolean)
             : [];
+          const propSpecsRaw = optionalStringFlag(flags, "prop-specs");
+          const propSpecs: SectionPayload["propSpecs"] = propSpecsRaw
+            ? (JSON.parse(propSpecsRaw) as SectionPayload["propSpecs"])
+            : {};
+          const castConditions = parseKeyValuePairs(
+            optionalStringFlag(flags, "cast-conditions"),
+          );
           const styleSlotId = optionalStringFlag(flags, "style-slot") ?? null;
           section = {
             id,
@@ -1228,6 +1393,8 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
             castVariants,
             backgroundAnchors,
             propSlotIds,
+            propSpecs,
+            castConditions,
             styleSlotId,
           };
         }
@@ -1576,6 +1743,27 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
         );
         const stageRaw = optionalStringFlag(flags, "stage") ?? "draft";
         const stage = stageRaw === "clean" ? "clean" : "draft";
+        const sfxStyleRaw = optionalStringFlag(flags, "style") ?? "auto";
+        if (!(SFX_STYLES as readonly string[]).includes(sfxStyleRaw)) {
+          throw new Error(
+            `--style must be one of ${SFX_STYLES.join(", ")} (got "${sfxStyleRaw}")`,
+          );
+        }
+        const sfxOrientationRaw =
+          optionalStringFlag(flags, "orientation") ?? "auto";
+        if (
+          !(SFX_ORIENTATIONS as readonly string[]).includes(sfxOrientationRaw)
+        ) {
+          throw new Error(
+            `--orientation must be one of ${SFX_ORIENTATIONS.join(", ")} (got "${sfxOrientationRaw}")`,
+          );
+        }
+        const haloStyleRaw = optionalStringFlag(flags, "halo-style") ?? "auto";
+        if (!(SFX_HALO_STYLES as readonly string[]).includes(haloStyleRaw)) {
+          throw new Error(
+            `--halo-style must be one of ${SFX_HALO_STYLES.join(", ")} (got "${haloStyleRaw}")`,
+          );
+        }
         const rotationDeg = Number(
           optionalStringFlag(flags, "rotation") ?? "0",
         );
@@ -1595,9 +1783,12 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
             rotation,
             stage,
             fontId: "default",
+            sfxStyle: sfxStyleRaw as SfxStyle,
+            sfxOrientation: sfxOrientationRaw as SfxOrientation,
+            haloStyle: haloStyleRaw as SfxHaloStyle,
             color: "#000000",
             haloColor: "#ffffff",
-            haloWidth: 0.008,
+            haloWidth: 0.0055,
             renderedAssetPath: null,
           },
         });
@@ -1716,6 +1907,7 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
         const maskPath = resolve(requireStringFlag(flags, "mask"));
         const instruction = requireStringFlag(flags, "instruction");
         const decisionModel = optionalStringFlag(flags, "decision-model");
+        const provider = optionalStringFlag(flags, "provider");
         const maskBytes = await Bun.file(maskPath).bytes();
 
         const res = await fetch(
@@ -1727,6 +1919,7 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
               instruction,
               maskPngBase64: Buffer.from(maskBytes).toString("base64"),
               ...(decisionModel ? { decisionModel } : {}),
+              ...(provider ? { imageProvider: provider } : {}),
             }),
           },
         );
@@ -1772,9 +1965,11 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
         const dpi = optionalStringFlag(flags, "dpi") ?? "350";
         const width = optionalStringFlag(flags, "width");
         const tone = optionalStringFlag(flags, "tone");
+        const provider = optionalStringFlag(flags, "provider");
         const qs = new URLSearchParams({ dpi });
         if (width) qs.set("width", width);
         if (tone) qs.set("tone", tone);
+        if (provider) qs.set("provider", provider);
 
         const res = await fetch(
           `${serverUrl}/api/projects/${encodeURIComponent(projectId)}/pages/${encodeURIComponent(pageId)}/export.psd?${qs.toString()}`,
@@ -1808,8 +2003,10 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
         const outPath = resolve(requireStringFlag(flags, "out"));
         const width = optionalStringFlag(flags, "width") ?? "1200";
         const tone = optionalStringFlag(flags, "tone");
+        const provider = optionalStringFlag(flags, "provider");
         const qs = new URLSearchParams({ width });
         if (tone) qs.set("tone", tone);
+        if (provider) qs.set("provider", provider);
 
         const res = await fetch(
           `${serverUrl}/api/projects/${encodeURIComponent(projectId)}/pages/${encodeURIComponent(pageId)}/export.png?${qs.toString()}`,
@@ -1841,9 +2038,11 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
         const outPath = resolve(requireStringFlag(flags, "out"));
         const width = optionalStringFlag(flags, "width");
         const tone = optionalStringFlag(flags, "tone");
+        const provider = optionalStringFlag(flags, "provider");
         const qs = new URLSearchParams();
         if (width) qs.set("width", width);
         if (tone) qs.set("tone", tone);
+        if (provider) qs.set("provider", provider);
         const query = qs.toString() ? `?${qs.toString()}` : "";
 
         const res = await fetch(

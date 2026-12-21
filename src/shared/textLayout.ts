@@ -212,8 +212,11 @@ const PUNCT_OFFSET_EM = 0.6;
 const SMALL_KANA_OFFSET_EM = 0.1;
 const RUBY_SCALE = 0.5;
 
+// 明示区切り `｜親文字《ルビ》` は任意文字列を許容。暗黙漢字区切り `漢字《かな》` は
+// かな表記（ひらがな・カタカナ・長音・中黒等）のみに限定し、`企業連合《AEGIS》` や
+// `機動兵器《WHITE RABBIT》` のようなコードネーム併記を誤ってルビ化しない。
 const RUBY_TOKEN_RE =
-  /(?:[｜|]([^｜|《》\n]+)《([^》\n]+)》)|([\p{Script=Han}々〆ヶ]+)《([^》\n]+)》/gu;
+  /(?:[｜|]([^｜|《》\n]+)《([^》\n]+)》)|([\p{Script=Han}々〆ヶ]+)《([\p{Script=Hiragana}\p{Script=Katakana}ー・ゝゞヽヾ\s]+)》/gu;
 
 /**
  * テキスト中の日本語ルビ記法をパースして親文字とルビのセグメント列を返す。
@@ -287,15 +290,39 @@ function toChars(text: string): string[] {
   return Array.from(text);
 }
 
-const JAPANESE_PARTICLES = [
+const JAPANESE_WORD_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter("ja", { granularity: "word" })
+    : null;
+
+const BOUND_MORPHEME_TOKENS = new Set([
+  "が",
+  "を",
+  "に",
+  "へ",
+  "と",
+  "で",
   "から",
   "まで",
   "より",
-  "って",
+  "の",
+  "は",
+  "も",
+  "や",
+  "ね",
+  "よ",
+  "ぞ",
+  "さ",
+  "な",
+  "か",
+  "わ",
+  "じゃ",
   "では",
   "には",
   "へは",
   "とは",
+  "なら",
+  "って",
   "ので",
   "のに",
   "ても",
@@ -311,21 +338,57 @@ const JAPANESE_PARTICLES = [
   "ながら",
   "たり",
   "だり",
-  "を",
-  "が",
-  "に",
-  "へ",
-  "と",
-  "で",
-  "の",
-  "は",
-  "も",
-  "や",
-  "ね",
-  "よ",
-  "ぞ",
-  "さ",
-];
+  "により",
+  "によって",
+  "だ",
+  "です",
+  "でした",
+  "ます",
+  "ました",
+  "ません",
+  "しま",
+  "した",
+  "して",
+  "しろ",
+  "せよ",
+  "する",
+  "され",
+  "れる",
+  "られる",
+  "せる",
+  "させる",
+  "ない",
+  "なく",
+  "なかっ",
+  "ぬ",
+  "ん",
+  "たい",
+  "たく",
+  "た",
+  "て",
+  "てい",
+  "ている",
+  "ていい",
+  "てる",
+  "り",
+  "く",
+  "い",
+  "う",
+  "よう",
+  "まい",
+  "らし",
+  "そう",
+  "だろ",
+  "でしょ",
+  "ちゃ",
+  "なきゃ",
+  "ちゃう",
+  "じゃう",
+  "くれ",
+  "くださ",
+  "なさい",
+]);
+
 const PHRASE_PUNCTUATION = new Set([
   "、",
   "。",
@@ -339,27 +402,191 @@ const PHRASE_PUNCTUATION = new Set([
   "‥",
 ]);
 
-/** 日本語の文節を壊しにくい折返し候補。辞書を使わず、句読点・助詞末尾・語種境界だけを採用する。 */
-function phraseBreaks(chars: string[]): Set<number> {
-  const result = new Set<number>();
-  for (let index = 1; index < chars.length; index += 1) {
-    const before = chars[index - 1]!;
-    const after = chars[index]!;
-    const prefix = chars.slice(0, index).join("");
-    if (
-      PHRASE_PUNCTUATION.has(before) ||
-      JAPANESE_PARTICLES.some((particle) => prefix.endsWith(particle))
-    ) {
-      result.add(index);
+export interface BunsetsuSpan {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/**
+ * Bun 標準の `Intl.Segmenter("ja", { granularity: "word" })` を基盤に、
+ * 付属語（助詞・助動詞・送り仮名・句読点）を自立語へ結合して日本語の文節スパン列を抽出する。
+ * 外部辞書パッケージ不要で決定論的に動作する。
+ */
+export function segmentJapaneseBunsetsu(plainText: string): BunsetsuSpan[] {
+  const chars = toChars(plainText);
+  if (chars.length === 0) return [];
+
+  const rawTokens: Array<{ start: number; end: number; text: string }> = [];
+  if (JAPANESE_WORD_SEGMENTER) {
+    let charPos = 0;
+    for (const seg of JAPANESE_WORD_SEGMENTER.segment(plainText)) {
+      const len = toChars(seg.segment).length;
+      if (len > 0) {
+        rawTokens.push({
+          start: charPos,
+          end: charPos + len,
+          text: seg.segment,
+        });
+        charPos += len;
+      }
+    }
+  } else {
+    chars.forEach((ch, idx) => {
+      rawTokens.push({ start: idx, end: idx + 1, text: ch });
+    });
+  }
+
+  const spans: BunsetsuSpan[] = [];
+  for (const tok of rawTokens) {
+    if (spans.length === 0) {
+      spans.push({ ...tok });
       continue;
     }
-    const beforeJapanese =
-      /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(before);
-    const afterJapanese =
-      /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(after);
-    if (beforeJapanese !== afterJapanese) result.add(index);
+    const prev = spans[spans.length - 1]!;
+    const prevChars = toChars(prev.text);
+    const prevLastChar = prevChars[prevChars.length - 1] ?? "";
+    const tokChars = toChars(tok.text);
+
+    const isAllPunctOrLeadingProhibited = tokChars.every(
+      (c) => PHRASE_PUNCTUATION.has(c) || LEADING_PROHIBITED.has(c),
+    );
+    const prevEndsWithOpenBracket = TRAILING_PROHIBITED.has(prevLastChar);
+    const prevEndsWithKanji = /\p{Script=Han}/u.test(prevLastChar);
+    const prevEndsWithHiragana = /\p{Script=Hiragana}/u.test(prevLastChar);
+    const tokIsPureHiragana = /^[\p{Script=Hiragana}ー]+$/u.test(tok.text);
+    const tokIsPureKanji = /^[\p{Script=Han}々〆ヶ]+$/u.test(tok.text);
+    const prevIsAllKanji = /^[\p{Script=Han}々〆ヶ]+$/u.test(prev.text);
+    const tokIsBound = BOUND_MORPHEME_TOKENS.has(tok.text);
+
+    const shouldAttach =
+      isAllPunctOrLeadingProhibited ||
+      prevEndsWithOpenBracket ||
+      tokIsBound ||
+      (prevEndsWithKanji && tokIsPureHiragana) ||
+      (prevIsAllKanji && tokIsPureKanji) ||
+      (prevEndsWithHiragana &&
+        (tok.text === "い" ||
+          tok.text === "く" ||
+          tok.text === "て" ||
+          tok.text === "た" ||
+          tok.text === "り"));
+
+    if (shouldAttach) {
+      prev.end = tok.end;
+      prev.text += tok.text;
+    } else {
+      spans.push({ ...tok });
+    }
   }
-  return result;
+
+  return spans;
+}
+
+/**
+ * テキスト中で自然に1行/1列へ収めたい最長文節・ルビ親文字長を見積もる（吹き出しサイズ決定用）。
+ */
+export function estimateLongestNaturalBunsetsuChars(text: string): number {
+  const paragraphs = text.split(/\r?\n/);
+  let longest = 0;
+  for (const paragraph of paragraphs) {
+    const { plainText, spans } = extractParagraphRubySpans(paragraph);
+    for (const r of spans) {
+      longest = Math.max(longest, r.end - r.start);
+    }
+    for (const b of segmentJapaneseBunsetsu(plainText)) {
+      const trimmedLen = toChars(b.text.trim()).length;
+      longest = Math.max(longest, trimmedLen);
+    }
+  }
+  return longest;
+}
+
+function buildBreakPenalties(
+  plainText: string,
+  cells: readonly LayoutCell[],
+  rubySpans: readonly RubySpan[],
+): number[] {
+  const n = cells.length;
+  const penalties = new Array<number>(n + 1).fill(0);
+  if (n <= 1) return penalties;
+
+  const bunsetsuEnds = new Set<number>();
+  const bunsetsuSpans = segmentJapaneseBunsetsu(plainText);
+  for (const span of bunsetsuSpans) {
+    bunsetsuEnds.add(span.end);
+  }
+
+  const rawWordEnds = new Set<number>();
+  if (JAPANESE_WORD_SEGMENTER) {
+    let pos = 0;
+    for (const seg of JAPANESE_WORD_SEGMENTER.segment(plainText)) {
+      pos += toChars(seg.segment).length;
+      rawWordEnds.add(pos);
+    }
+  }
+
+  const plainChars = toChars(plainText);
+  for (let k = 1; k < n; k += 1) {
+    const prevCell = cells[k - 1]!;
+    const nextCell = cells[k]!;
+    const charOffset = nextCell.charStart;
+    const beforeChar = plainChars[charOffset - 1] ?? prevCell.text.slice(-1);
+    const afterChar = plainChars[charOffset] ?? nextCell.text[0] ?? "";
+
+    const splitsRuby = rubySpans.some(
+      (s) => s.start < charOffset && charOffset < s.end,
+    );
+    const splitsAsciiWord =
+      isAsciiWordCell(prevCell) && isAsciiWordCell(nextCell);
+
+    if (splitsRuby || splitsAsciiWord) {
+      penalties[k] = 6000;
+      continue;
+    }
+
+    if (
+      bunsetsuEnds.has(charOffset) ||
+      PHRASE_PUNCTUATION.has(beforeChar) ||
+      /\s/.test(beforeChar) ||
+      (beforeChar === "/" && afterChar !== "/") ||
+      ((beforeChar === "-" ||
+        beforeChar === "—" ||
+        beforeChar === "―" ||
+        beforeChar === "─") &&
+        afterChar !== beforeChar)
+    ) {
+      penalties[k] = 0;
+      continue;
+    }
+
+    if (
+      rawWordEnds.has(charOffset) ||
+      (beforeChar === "て" && /^[\p{Script=Hiragana}]/u.test(afterChar))
+    ) {
+      penalties[k] = 180;
+      continue;
+    }
+
+    const beforeJapanese =
+      /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(
+        beforeChar,
+      );
+    const afterJapanese =
+      /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(afterChar);
+    if (beforeJapanese !== afterJapanese) {
+      penalties[k] = 80;
+      continue;
+    }
+
+    penalties[k] = 1200;
+  }
+
+  return penalties;
+}
+
+function isAsciiWordCell(cell: LayoutCell): boolean {
+  return /^[0-9A-Za-z]+$/.test(cell.text);
 }
 
 interface LayoutCell {
@@ -370,59 +597,166 @@ interface LayoutCell {
 }
 
 /**
- * 貪欲法での折り返し + 簡易禁則処理。`measureAdvance` は「この文字を追加する時の送り幅(page 単位)」。
+ * 文節境界・ルビ親文字保護・行長バランスを考慮した動的計画法(DP)折り返し + 禁則処理。
+ * `measureAdvance` は「この文字を追加する時の送り幅(page 単位)」。
  * `maxExtent` が undefined/0以下なら折り返さない(禁則処理も適用対象が無いので実質no-op)。
  */
 function wrapCells(
   cells: LayoutCell[],
   measureAdvance: (cell: LayoutCell) => number,
   maxExtent: number | undefined,
+  plainText = "",
+  rubySpans: readonly RubySpan[] = [],
 ): LayoutCell[][] {
   if (cells.length === 0) {
     return [[]];
   }
-  const lines: LayoutCell[][] = [];
-  let current: LayoutCell[] = [];
-  let currentExtent = 0;
-  const breaks = phraseBreaks(cells.map((c) => c.text));
-  let sourceIndex = 0;
-  for (const cell of cells) {
-    const advance = measureAdvance(cell);
-    if (
-      maxExtent !== undefined &&
-      maxExtent > 0 &&
-      current.length > 0 &&
-      currentExtent + advance > maxExtent
-    ) {
-      let breakAt = -1;
-      const lineStart = sourceIndex - current.length;
-      for (let candidate = sourceIndex; candidate > lineStart; candidate -= 1) {
-        if (breaks.has(candidate)) {
-          breakAt = candidate - lineStart;
-          break;
-        }
+  if (maxExtent === undefined || maxExtent <= 0) {
+    return [cells];
+  }
+
+  const m = cells.length;
+  const advances = cells.map((cell) => measureAdvance(cell));
+  const prefix = new Array<number>(m + 1).fill(0);
+  for (let i = 0; i < m; i += 1) {
+    prefix[i + 1] = prefix[i]! + advances[i]!;
+  }
+
+  if (prefix[m]! <= maxExtent + 1e-9) {
+    return [cells];
+  }
+
+  const breakPenalties = buildBreakPenalties(plainText, cells, rubySpans);
+  const dp = new Array<number>(m + 1).fill(Number.POSITIVE_INFINITY);
+  const nextBreak = new Array<number>(m + 1).fill(m);
+  dp[m] = 0;
+
+  for (let i = m - 1; i >= 0; i -= 1) {
+    // 2行目以降の行頭スペースはスキップして幅を見積もる
+    let startIdx = i;
+    if (i > 0) {
+      while (startIdx < m && /^\s+$/.test(cells[startIdx]!.text)) {
+        startIdx += 1;
       }
-      // 文節まで戻して行が半分未満になる場合は、過度な空きを避けて従来の文字折返しにする。
-      if (breakAt > 0 && breakAt >= Math.ceil(current.length / 2)) {
-        const carry = current.splice(breakAt);
-        lines.push(current);
-        current = carry;
-        currentExtent = current.reduce(
-          (sum, item) => sum + measureAdvance(item),
-          0,
-        );
-      } else {
-        lines.push(current);
-        current = [];
-        currentExtent = 0;
+      if (startIdx >= m) {
+        dp[i] = 0;
+        nextBreak[i] = m;
+        continue;
       }
     }
-    current.push(cell);
-    currentExtent += advance;
-    sourceIndex += 1;
+
+    for (let j = startIdx + 1; j <= m; j += 1) {
+      let endIdx = j;
+      while (endIdx > startIdx + 1 && /^\s+$/.test(cells[endIdx - 1]!.text)) {
+        endIdx -= 1;
+      }
+      const lineExtent = prefix[endIdx]! - prefix[startIdx]!;
+      if (lineExtent > maxExtent + 1e-9 && j > startIdx + 1) {
+        break;
+      }
+
+      const slackRatio = Math.max(
+        0,
+        1 - lineExtent / Math.max(1e-9, maxExtent),
+      );
+      let lineCost: number;
+      if (j === m) {
+        const tailLen = endIdx - startIdx;
+        const tailIsOrphanKana =
+          m >= 6 &&
+          tailLen <= 2 &&
+          cells
+            .slice(startIdx, endIdx)
+            .every(
+              (c) =>
+                /^[\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(c.text) ||
+                PHRASE_PUNCTUATION.has(c.text) ||
+                LEADING_PROHIBITED.has(c.text),
+            );
+        lineCost = (tailIsOrphanKana ? 40 : 0) + slackRatio * 2;
+      } else {
+        // 次行先頭が行頭禁則文字（。、等）なら、直後の applyKinsoku でぶら下げ追い込みされるため
+        // 実質的な区切り位置は禁則文字の後ろ（j+1）としてペナルティを評価する。
+        let semanticBreakIdx = j;
+        while (
+          semanticBreakIdx < m &&
+          LEADING_PROHIBITED.has(cells[semanticBreakIdx]!.text)
+        ) {
+          semanticBreakIdx += 1;
+        }
+        const effectivePenalty =
+          semanticBreakIdx >= m ? 0 : breakPenalties[semanticBreakIdx]!;
+        lineCost = slackRatio * slackRatio * 18 + effectivePenalty + 4;
+      }
+
+      const total = lineCost + dp[j]!;
+      if (total < dp[i]!) {
+        dp[i] = total;
+        nextBreak[i] = j;
+      }
+    }
   }
-  lines.push(current);
-  return applyKinsoku(lines);
+
+  const lines: LayoutCell[][] = [];
+  let cursor = 0;
+  while (cursor < m) {
+    let j = nextBreak[cursor]!;
+    if (j <= cursor) j = cursor + 1;
+    let sliceStart = cursor;
+    if (lines.length > 0) {
+      while (sliceStart < j && /^\s+$/.test(cells[sliceStart]!.text)) {
+        sliceStart += 1;
+      }
+    }
+    let sliceEnd = j;
+    while (
+      sliceEnd > sliceStart + 1 &&
+      /^\s+$/.test(cells[sliceEnd - 1]!.text)
+    ) {
+      sliceEnd -= 1;
+    }
+    if (sliceStart < sliceEnd) {
+      lines.push(cells.slice(sliceStart, sliceEnd));
+    }
+    cursor = j;
+  }
+
+  if (lines.length === 0) {
+    lines.push([]);
+  }
+  return balanceJapaneseOrphanTail(applyKinsoku(lines));
+}
+
+/**
+ * 末尾行が「す。」「だ。」のような 1 文字＋句読点の孤立状態になった場合、
+ * 直前行末が句点・感嘆符・英単語途中・行末禁則でないときに限り 1 文字だけ引き下げて読みやすく揃える。
+ */
+function balanceJapaneseOrphanTail(lines: LayoutCell[][]): LayoutCell[][] {
+  if (lines.length < 2) return lines;
+  const prev = lines[lines.length - 2]!;
+  const last = lines[lines.length - 1]!;
+  if (prev.length < 4 || last.length === 0 || last.length > 2) return lines;
+  const lastIsOrphan =
+    (last.length === 1 &&
+      /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(last[0]!.text)) ||
+    (last.length === 2 &&
+      /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(last[0]!.text) &&
+      (PHRASE_PUNCTUATION.has(last[1]!.text) ||
+        LEADING_PROHIBITED.has(last[1]!.text)));
+  if (!lastIsOrphan) return lines;
+  const prevTail = prev[prev.length - 1]!;
+  if (
+    PHRASE_PUNCTUATION.has(prevTail.text) ||
+    TRAILING_PROHIBITED.has(prevTail.text) ||
+    isAsciiWordCell(prevTail) ||
+    !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(
+      prevTail.text,
+    )
+  ) {
+    return lines;
+  }
+  last.unshift(prev.pop()!);
+  return lines;
 }
 
 /**
@@ -536,7 +870,15 @@ function layoutHorizontal(
     }));
     const measureAdvance = (cell: LayoutCell) =>
       ctx.getGlyph(cell.text).advanceWidth * ctx.emScale * ctx.letterSpacing;
-    allLines.push(...wrapCells(cells, measureAdvance, ctx.maxWidth));
+    allLines.push(
+      ...wrapCells(
+        cells,
+        measureAdvance,
+        ctx.maxWidth,
+        extracted.plainText,
+        extracted.spans,
+      ),
+    );
   });
 
   const lineWidths: number[] = [];
@@ -630,7 +972,33 @@ function layoutHorizontal(
           const baseStartX = matching[0]!.startX + shiftX;
           const baseEndX = matching[matching.length - 1]!.endX + shiftX;
           const baseCenterX = (baseStartX + baseEndX) / 2;
-          const rubyChars = toChars(span.ruby);
+          const allRubyChars = toChars(span.ruby);
+          const overlapStart = Math.max(
+            span.start,
+            matching[0]!.cell.charStart,
+          );
+          const overlapEnd = Math.min(
+            span.end,
+            matching[matching.length - 1]!.cell.charEnd,
+          );
+          const spanLen = Math.max(1, span.end - span.start);
+          const rStart =
+            overlapStart <= span.start
+              ? 0
+              : Math.round(
+                  ((overlapStart - span.start) / spanLen) * allRubyChars.length,
+                );
+          const rEnd =
+            overlapEnd >= span.end
+              ? allRubyChars.length
+              : Math.max(
+                  rStart,
+                  Math.round(
+                    ((overlapEnd - span.start) / spanLen) * allRubyChars.length,
+                  ),
+                );
+          const rubyChars = allRubyChars.slice(rStart, rEnd);
+          if (rubyChars.length === 0) continue;
           const rubyMetrics = rubyChars.map((rc) => ctx.getGlyph(rc));
           const rubyTotalW = rubyMetrics.reduce(
             (sum, m) => sum + m.advanceWidth * rubyEmScale,
@@ -710,9 +1078,18 @@ function layoutVertical(
     const chars = toChars(extracted.plainText);
     const cells: LayoutCell[] = [];
     for (let index = 0; index < chars.length;) {
+      const head = chars.slice(0, index).join("");
       const tail = chars.slice(index).join("");
       const asciiRun = tail.match(/^[0-9A-Za-z%.!?]+/)?.[0];
-      if (asciiRun && Array.from(asciiRun).length > 3) {
+      const isPartOfMultiWordLatin =
+        Boolean(asciiRun) &&
+        /^[A-Za-z]{2,3}$/.test(asciiRun!) &&
+        (/^[A-Za-z]{2,3}(?:\s+|\/\/|-)[A-Za-z]/.test(tail) ||
+          /[A-Za-z](?:\s+|\/\/|-)$/.test(head));
+      if (
+        asciiRun &&
+        (Array.from(asciiRun).length > 3 || isPartOfMultiWordLatin)
+      ) {
         const runChars = Array.from(asciiRun);
         runChars.forEach((rc, offset) => {
           cells.push({
@@ -764,8 +1141,39 @@ function layoutVertical(
         : provider.unitsPerEm;
       return base * ctx.emScale * ctx.letterSpacing;
     };
-    allColumns.push(...wrapCells(cells, measureAdvance, ctx.maxWidth));
+    allColumns.push(
+      ...wrapCells(
+        cells,
+        measureAdvance,
+        ctx.maxWidth,
+        extracted.plainText,
+        extracted.spans,
+      ),
+    );
   });
+
+  // ルビ付き列が右隣列の本文へ衝突しないよう、2列目以降でルビを持つ列のみ列間ギャップを拡張する。
+  const colHasRuby = allColumns.map((col) =>
+    col.some((cell) => {
+      const spans = paragraphSpans[cell.paragraphIndex];
+      return Boolean(
+        spans?.some(
+          (span) => cell.charStart < span.end && cell.charEnd > span.start,
+        ),
+      );
+    }),
+  );
+  const colCenterXByCol: number[] = [];
+  for (let colIndex = 0; colIndex < allColumns.length; colIndex += 1) {
+    if (colIndex === 0) {
+      colCenterXByCol.push(0);
+    } else {
+      const extraRubyGap = colHasRuby[colIndex] ? style.size * 0.48 : 0;
+      colCenterXByCol.push(
+        colCenterXByCol[colIndex - 1]! - columnPitch - extraRubyGap,
+      );
+    }
+  }
 
   const colHeights: number[] = [];
   const rawGlyphsByCol: PositionedGlyph[][] = [];
@@ -781,7 +1189,7 @@ function layoutVertical(
   allColumns.forEach((col, colIndex) => {
     let cursorY = 0;
     // 列は右→左に進む(第0列が最も右)。
-    const colCenterX = -colIndex * columnPitch;
+    const colCenterX = colCenterXByCol[colIndex] ?? -colIndex * columnPitch;
     const colGlyphs: PositionedGlyph[] = [];
     const placedCells: Array<{
       cell: LayoutCell;
@@ -920,7 +1328,33 @@ function layoutVertical(
           const baseBottomY = matching[matching.length - 1]!.bottomY + shiftY;
           const baseCenterY = (baseTopY + baseBottomY) / 2;
           const rubyColCenterX = matching[0]!.colCenterX + style.size * 0.75;
-          const rubyChars = toChars(span.ruby);
+          const allRubyChars = toChars(span.ruby);
+          const overlapStart = Math.max(
+            span.start,
+            matching[0]!.cell.charStart,
+          );
+          const overlapEnd = Math.min(
+            span.end,
+            matching[matching.length - 1]!.cell.charEnd,
+          );
+          const spanLen = Math.max(1, span.end - span.start);
+          const rStart =
+            overlapStart <= span.start
+              ? 0
+              : Math.round(
+                  ((overlapStart - span.start) / spanLen) * allRubyChars.length,
+                );
+          const rEnd =
+            overlapEnd >= span.end
+              ? allRubyChars.length
+              : Math.max(
+                  rStart,
+                  Math.round(
+                    ((overlapEnd - span.start) / spanLen) * allRubyChars.length,
+                  ),
+                );
+          const rubyChars = allRubyChars.slice(rStart, rEnd);
+          if (rubyChars.length === 0) continue;
           const rubyStep = provider.unitsPerEm * rubyEmScale;
           const rubyTotalH = rubyChars.length * rubyStep;
           let ry = baseCenterY - rubyTotalH / 2;
@@ -962,7 +1396,9 @@ function layoutVertical(
   });
 
   const numCols = allColumns.length;
-  const minX = -(numCols - 1) * columnPitch - style.size / 2;
+  const leftmostColX =
+    colCenterXByCol[numCols - 1] ?? -(numCols - 1) * columnPitch;
+  const minX = leftmostColX - style.size / 2;
   const maxX = style.size / 2;
   const minY = 0;
   const maxY = blockHeight;

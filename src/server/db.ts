@@ -21,6 +21,7 @@ import type {
 import type {
   CastDefinition,
   PanelSlot,
+  PropSpec,
   ReferenceRole,
   ReferenceSlot,
   Revision,
@@ -68,6 +69,8 @@ interface StorySectionRow {
   cast_variants_json: string;
   background_anchors_json: string;
   prop_slot_ids_json: string;
+  prop_specs_json?: string;
+  cast_conditions_json?: string;
   style_slot_id: string | null;
   created_at: string;
   updated_at: string;
@@ -153,6 +156,12 @@ function rowToStorySection(row: StorySectionRow): StorySectionRecord {
       string
     >,
     propSlotIds: JSON.parse(row.prop_slot_ids_json) as string[],
+    propSpecs: row.prop_specs_json
+      ? (JSON.parse(row.prop_specs_json) as Record<string, PropSpec>)
+      : {},
+    castConditions: row.cast_conditions_json
+      ? (JSON.parse(row.cast_conditions_json) as Record<string, string>)
+      : {},
     styleSlotId: row.style_slot_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -281,6 +290,8 @@ export class MangaStore {
         cast_variants_json TEXT NOT NULL DEFAULT '{}',
         background_anchors_json TEXT NOT NULL DEFAULT '{}',
         prop_slot_ids_json TEXT NOT NULL DEFAULT '[]',
+        prop_specs_json TEXT NOT NULL DEFAULT '{}',
+        cast_conditions_json TEXT NOT NULL DEFAULT '{}',
         style_slot_id TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -367,6 +378,24 @@ export class MangaStore {
       CREATE INDEX IF NOT EXISTS idx_decision_comparisons_project
         ON decision_comparisons(project_id, created_at);
     `);
+
+    // 既存 DB 互換マイグレーション（story_sections の拡張カラムを不足時のみ追加）
+    const sectionCols = new Set(
+      this.db
+        .query<{ name: string }, []>("PRAGMA table_info(story_sections)")
+        .all()
+        .map((c) => c.name),
+    );
+    if (!sectionCols.has("prop_specs_json")) {
+      this.db.run(
+        "ALTER TABLE story_sections ADD COLUMN prop_specs_json TEXT NOT NULL DEFAULT '{}';",
+      );
+    }
+    if (!sectionCols.has("cast_conditions_json")) {
+      this.db.run(
+        "ALTER TABLE story_sections ADD COLUMN cast_conditions_json TEXT NOT NULL DEFAULT '{}';",
+      );
+    }
   }
 
   close(): void {
@@ -606,9 +635,10 @@ export class MangaStore {
       .query(
         `INSERT INTO story_sections (
            id, project_id, order_index, title, location_tag, time_of_day_tag,
-           cast_variants_json, background_anchors_json, prop_slot_ids_json, style_slot_id,
+           cast_variants_json, background_anchors_json, prop_slot_ids_json,
+           prop_specs_json, cast_conditions_json, style_slot_id,
            created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            order_index = excluded.order_index,
            title = excluded.title,
@@ -617,6 +647,8 @@ export class MangaStore {
            cast_variants_json = excluded.cast_variants_json,
            background_anchors_json = excluded.background_anchors_json,
            prop_slot_ids_json = excluded.prop_slot_ids_json,
+           prop_specs_json = excluded.prop_specs_json,
+           cast_conditions_json = excluded.cast_conditions_json,
            style_slot_id = excluded.style_slot_id,
            updated_at = excluded.updated_at`,
       )
@@ -630,6 +662,8 @@ export class MangaStore {
         JSON.stringify(record.castVariants),
         JSON.stringify(record.backgroundAnchors),
         JSON.stringify(record.propSlotIds),
+        JSON.stringify(record.propSpecs ?? {}),
+        JSON.stringify(record.castConditions ?? {}),
         record.styleSlotId,
         record.createdAt,
         record.updatedAt,
@@ -653,6 +687,43 @@ export class MangaStore {
         record.createdAt,
         record.updatedAt,
       );
+  }
+
+  shiftPageNumbersFrom(
+    projectId: string,
+    fromPageNumber: number,
+    delta: number,
+    updatedAt: string,
+  ): void {
+    this.db
+      .query(
+        `UPDATE pages
+         SET page_number = page_number + ?, updated_at = ?
+         WHERE project_id = ? AND page_number >= ?`,
+      )
+      .run(delta, updatedAt, projectId, fromPageNumber);
+  }
+
+  reorderProjectPages(
+    projectId: string,
+    orderedPageIds: readonly string[],
+    updatedAt: string,
+  ): void {
+    const stmt = this.db.query(
+      `UPDATE pages
+       SET page_number = ?, updated_at = ?
+       WHERE project_id = ? AND id = ?`,
+    );
+    orderedPageIds.forEach((pageId, idx) => {
+      stmt.run(idx + 1, updatedAt, projectId, pageId);
+    });
+  }
+
+  deletePageRow(projectId: string, pageId: string): boolean {
+    const result = this.db
+      .query("DELETE FROM pages WHERE project_id = ? AND id = ?")
+      .run(projectId, pageId);
+    return result.changes === 1;
   }
 
   /**

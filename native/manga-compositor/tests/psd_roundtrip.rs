@@ -149,6 +149,8 @@ fn build_synthetic_manga_manifest(
         )),
         halo_color: "#ffffff".to_string(),
         halo_radius_px: 3,
+        halo_style: Default::default(),
+        allow_auto_invert: true,
     };
 
     PsdExportManifest {

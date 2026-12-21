@@ -229,3 +229,39 @@ test("selectDiverseLayouts: 実質同案を間引き、足りなければスコ�
   // 上位1件と「見た目が同じ」判定になる候補は、多様枠がある限り選ばれない
   //(3コマ内蔵プールは形が散っているため、ここでは件数と非重複のみを固定)。
 });
+
+test("preferDiagonal: アクション場面で2〜6コマすべて斜め多角形プリセットが首位選出される", () => {
+  const cases: Array<MangaVisualScale[]> = [
+    ["medium", "medium"],
+    ["large", "medium", "medium"],
+    ["medium", "medium", "medium", "large"],
+    ["medium", "medium", "medium", "medium", "large"],
+    ["medium", "medium", "medium", "medium", "medium", "medium"],
+  ];
+  for (const scales of cases) {
+    const diagDemands = scales.map((visualScale) =>
+      buildPanelDemand({
+        visualScale,
+        totalCharacters: 12,
+        balloonCount: 1,
+        preferDiagonal: true,
+      }),
+    );
+    const feasible = feasibleLayouts(diagDemands);
+    assert.ok(feasible.length > 0, `feasible exists for ${scales.length}`);
+    const topEntry = feasible[0]!;
+    const features = extractLayoutFeatures(
+      topEntry.layoutId,
+      findLayoutPreset(topEntry.layoutId)!.layout,
+    );
+    assert.equal(
+      features.hasDiagonal,
+      true,
+      `expected diagonal layout for ${scales.length} panels, got ${topEntry.layoutId}`,
+    );
+    assert.ok(
+      topEntry.reasons.some((r) => r.code === "diagonal-preferred"),
+      `diagonal-preferred reason emitted for ${topEntry.layoutId}`,
+    );
+  }
+});

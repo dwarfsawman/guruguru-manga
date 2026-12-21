@@ -27,6 +27,7 @@ export interface ComfyModelNames {
   fluxUnet?: string;
   fluxClip?: string;
   fluxVae?: string;
+  sam3Checkpoint?: string;
   sam3Unet?: string;
   sam3Clip?: string;
   birefnetModel?: string;
@@ -85,7 +86,8 @@ export class ComfyImageProvider implements ImageGenerationProvider {
         DEFAULT_WORKFLOWS_DIR,
     );
     this.pollIntervalMs = options.pollIntervalMs ?? 150;
-    this.timeoutMs = options.timeoutMs ?? 120_000;
+    this.timeoutMs =
+      options.timeoutMs ?? Number(process.env.COMFYUI_TIMEOUT_MS ?? 300_000);
     this.models = options.models ?? {};
     this.fetchFn = options.fetchFn ?? fetch;
   }
@@ -123,8 +125,50 @@ export class ComfyImageProvider implements ImageGenerationProvider {
     return parsed.name ?? parsed.filename ?? filename;
   }
 
-  private async uploadLocalImage(imagePath: string): Promise<string> {
-    const bytes = await Bun.file(imagePath).bytes();
+  private async uploadLocalImage(
+    imagePath: string,
+    opts: {
+      alignMultiple16?: boolean;
+      avoidExactSize?: { widthPx: number; heightPx: number };
+    } = {},
+  ): Promise<string> {
+    let bytes: Uint8Array = await Bun.file(imagePath).bytes();
+    if (opts.alignMultiple16 || opts.avoidExactSize) {
+      try {
+        const meta = await new Bun.Image(bytes).metadata();
+        const w = meta.width ?? 0;
+        const h = meta.height ?? 0;
+        if (w > 4 && h > 4) {
+          let targetW = w;
+          let targetH = h;
+          let needsResize = false;
+
+          // Break FLUX 3 1:1 spatial RoPE copy-lock when a reference matches the target canvas size
+          if (
+            opts.avoidExactSize &&
+            Math.abs(w - opts.avoidExactSize.widthPx) <= 16 &&
+            Math.abs(h - opts.avoidExactSize.heightPx) <= 16
+          ) {
+            targetW = Math.max(384, Math.round((w * 0.75) / 16) * 16);
+            targetH = Math.max(384, Math.round((h * 0.75) / 16) * 16);
+            needsResize = true;
+          } else if (opts.alignMultiple16 && (w % 16 !== 0 || h % 16 !== 0)) {
+            targetW = Math.max(16, Math.round(w / 16) * 16);
+            targetH = Math.max(16, Math.round(h / 16) * 16);
+            needsResize = true;
+          }
+
+          if (needsResize) {
+            bytes = await new Bun.Image(bytes)
+              .resize(targetW, targetH, { fit: "fill" })
+              .png()
+              .bytes();
+          }
+        }
+      } catch {
+        // Keep original bytes if image metadata cannot be decoded (e.g. unit test mocks)
+      }
+    }
     return await this.uploadImageBytes(bytes, basename(imagePath));
   }
 
@@ -169,12 +213,14 @@ export class ComfyImageProvider implements ImageGenerationProvider {
           string,
           {
             outputs?: Record<string, { images?: ComfyHistoryOutputImage[] }>;
-            status?: { status_str?: string };
+            status?: { status_str?: string; messages?: unknown[] };
           }
         >;
         const entry = histJson[queued.prompt_id];
         if (entry?.status?.status_str === "error") {
-          throw new Error(`ComfyUI prompt ${queued.prompt_id} failed`);
+          throw new Error(
+            `ComfyUI prompt ${queued.prompt_id} failed: ${JSON.stringify(entry.status)}`,
+          );
         }
         if (entry?.outputs && Object.keys(entry.outputs).length > 0) {
           return entry.outputs;
@@ -235,32 +281,102 @@ export class ComfyImageProvider implements ImageGenerationProvider {
       graph["4"].inputs.height = req.canvas.heightPx;
     }
 
-    const pawnHint = req.pawns
-      .map(
-        (p) => `[${p.castId} facing=${p.facing} bbox=${p.pixelBBox.join(",")}]`,
-      )
-      .join(" ");
-    const fullPrompt = pawnHint ? `${req.prompt}\n${pawnHint}` : req.prompt;
+    const refs = req.references.slice(0, 10);
+    const refClauses: string[] = [];
+    for (let i = 0; i < refs.length; i += 1) {
+      const ref = refs[i]!;
+      const tag = `<ref_image_${i}>`;
+      if (ref.category === "cast") {
+        refClauses.push(
+          `take character ${ref.castId ?? "subject"}'s face, hair, and outfit identity from ${tag} in a newly drawn pose`,
+        );
+      } else if (ref.category === "background") {
+        refClauses.push(
+          `set the scene in the environment world of ${tag} from the requested camera angle`,
+        );
+      } else if (ref.category === "prop") {
+        refClauses.push(`use ${tag} for prop design when shown`);
+      } else if (ref.category === "style") {
+        refClauses.push(
+          `use crisp black ink linework and manga shading inspired by ${tag} without copying its subject`,
+        );
+      }
+    }
 
-    if (graph["5"]) {
-      graph["5"].inputs.clip_l = fullPrompt;
-      graph["5"].inputs.t5xxl = fullPrompt;
+    const layoutRows: Array<{
+      id: string;
+      bbox: [number, number, number, number];
+      desc: string;
+    }> = [];
+    const pawnRefs: string[] = [];
+    req.pawns.forEach((p, idx) => {
+      const objId = `obj_${idx + 1}`;
+      const [x1, y1, x2, y2] = p.normalizedBBox;
+      const toGrid = (v: number) =>
+        Math.max(0, Math.min(1000, Math.round(v * 1000)));
+      const ymin = toGrid(Math.min(y1, y2));
+      const xmin = toGrid(Math.min(x1, x2));
+      const ymax = toGrid(Math.max(y1, y2));
+      const xmax = toGrid(Math.max(x1, x2));
+      const refIdx = refs.findIndex(
+        (r) => r.category === "cast" && r.castId === p.castId,
+      );
+      const refNote = refIdx >= 0 ? ` matching <ref_image_${refIdx}>` : "";
+      layoutRows.push({
+        id: objId,
+        bbox: [ymin, xmin, ymax, xmax],
+        desc: `${p.castId}${refNote}, facing ${p.facing}`,
+      });
+      pawnRefs.push(`${p.castId} <${objId}>`);
+    });
+
+    const promptSegments =
+      refs.length > 0
+        ? [
+            `Create a newly composed frame (do not copy reference composition): ${req.prompt}`,
+          ]
+        : [req.prompt];
+    if (refClauses.length > 0) {
+      promptSegments.push(`References: ${refClauses.join("; ")}.`);
     }
-    if (graph["6"]) {
-      const neg = req.negativePrompt ?? "";
-      graph["6"].inputs.clip_l = neg;
-      graph["6"].inputs.t5xxl = neg;
+    if (pawnRefs.length > 0) {
+      promptSegments.push(
+        `Place ${pawnRefs.join(", ")} in their layout boxes.`,
+      );
     }
+    const basePrompt = promptSegments.join(" ");
+    const fullPrompt =
+      layoutRows.length > 0
+        ? `${basePrompt} ${JSON.stringify(layoutRows)}`
+        : basePrompt;
+
+    const assignPromptText = (
+      node: ComfyWorkflowNode | undefined,
+      text: string,
+    ) => {
+      if (!node) return;
+      if ("text" in node.inputs || node.class_type === "CLIPTextEncode") {
+        node.inputs.text = text;
+      } else {
+        node.inputs.clip_l = text;
+        node.inputs.t5xxl = text;
+      }
+    };
+
+    assignPromptText(graph["5"], fullPrompt);
+    assignPromptText(graph["6"], req.negativePrompt ?? "");
 
     // Bind up to 10 fixed reference slots without altering node set
-    const refs = req.references.slice(0, 10);
     for (let i = 0; i < 10; i += 1) {
       const loadNodeId = String(101 + i);
       const encodeNodeId = String(201 + i);
       const refLatentNodeId = String(301 + i);
       const ref = refs[i];
       if (ref) {
-        const uploaded = await this.uploadLocalImage(ref.imagePath);
+        const uploaded = await this.uploadLocalImage(ref.imagePath, {
+          alignMultiple16: true,
+          avoidExactSize: req.canvas,
+        });
         graph[loadNodeId]!.inputs.image = uploaded;
         graph[refLatentNodeId]!.inputs.latent = [encodeNodeId, 0];
       } else {
@@ -297,8 +413,12 @@ export class ComfyImageProvider implements ImageGenerationProvider {
     req: Flux3InpaintRequest,
   ): Promise<GeneratedImageArtifact> {
     const graph = await this.loadFixedTemplate("flux3_inpaint");
-    const uploadedSrc = await this.uploadLocalImage(req.sourceImagePath);
-    const uploadedMask = await this.uploadLocalImage(req.maskImagePath);
+    const uploadedSrc = await this.uploadLocalImage(req.sourceImagePath, {
+      alignMultiple16: true,
+    });
+    const uploadedMask = await this.uploadLocalImage(req.maskImagePath, {
+      alignMultiple16: true,
+    });
 
     if (this.models.fluxUnet && graph["1"]) {
       graph["1"].inputs.unet_name = this.models.fluxUnet;
@@ -312,8 +432,16 @@ export class ComfyImageProvider implements ImageGenerationProvider {
     if (graph["4"]) graph["4"].inputs.image = uploadedSrc;
     if (graph["5"]) graph["5"].inputs.image = uploadedMask;
     if (graph["6"]) {
-      graph["6"].inputs.clip_l = req.prompt;
-      graph["6"].inputs.t5xxl = req.prompt;
+      const inpaintPrompt = `In <ref_image_0>, ${req.prompt}`;
+      if (
+        "text" in graph["6"].inputs ||
+        graph["6"].class_type === "CLIPTextEncode"
+      ) {
+        graph["6"].inputs.text = inpaintPrompt;
+      } else {
+        graph["6"].inputs.clip_l = inpaintPrompt;
+        graph["6"].inputs.t5xxl = inpaintPrompt;
+      }
     }
     if (graph["9"]) {
       graph["9"].inputs.seed = req.seed;
@@ -342,8 +470,14 @@ export class ComfyImageProvider implements ImageGenerationProvider {
     const graph = await this.loadFixedTemplate("sam3_detect");
     const uploadedSrc = await this.uploadLocalImage(req.sourceImagePath);
 
-    if (this.models.sam3Unet && graph["1"]) {
-      graph["1"].inputs.unet_name = this.models.sam3Unet;
+    if (graph["1"]) {
+      if (graph["1"].class_type === "CheckpointLoaderSimple") {
+        if (this.models.sam3Checkpoint) {
+          graph["1"].inputs.ckpt_name = this.models.sam3Checkpoint;
+        }
+      } else if (this.models.sam3Unet) {
+        graph["1"].inputs.unet_name = this.models.sam3Unet;
+      }
     }
     if (this.models.sam3Clip && graph["2"]) {
       graph["2"].inputs.clip_name = this.models.sam3Clip;

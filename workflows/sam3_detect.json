@@ -1,16 +1,8 @@
 {
   "1": {
-    "class_type": "UNETLoader",
+    "class_type": "CheckpointLoaderSimple",
     "inputs": {
-      "unet_name": "sam3.safetensors",
-      "weight_dtype": "default"
-    }
-  },
-  "2": {
-    "class_type": "CLIPLoader",
-    "inputs": {
-      "clip_name": "sam3_text_encoder.safetensors",
-      "type": "sd3"
+      "ckpt_name": "sam3.1_multiplex_fp16.safetensors"
     }
   },
   "3": {
@@ -22,7 +14,7 @@
   "4": {
     "class_type": "CLIPTextEncode",
     "inputs": {
-      "clip": ["2", 0],
+      "clip": ["1", 1],
       "text": "hand"
     }
   },
@@ -32,7 +24,7 @@
       "width": 1024,
       "height": 1024,
       "bboxes": "[]",
-      "editor_state": []
+      "editor_state": {}
     }
   },
   "6": {

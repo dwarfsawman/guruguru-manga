@@ -3,8 +3,8 @@
 
 use crate::mask::{extract_protrusion_cutout, BinaryMask, MaskStats};
 use crate::postprocess::{
-    apply_tone_mode, composite_over, parse_hex_rgb, render_sfx_rgba_from_stylized_image,
-    render_sfx_rgba_from_svg, ToneMode,
+    apply_tone_mode, composite_over, parse_hex_rgb, render_sfx_rgba_from_stylized_image_styled,
+    render_sfx_rgba_from_svg_styled, sample_mean_luma_in_bounds, SfxHaloStyle, ToneMode,
 };
 use crate::psd_writer::{write_psd_bytes, LayerMaskSpec, PsdNode};
 use crate::svg_raster::{rasterize_polygon_mask_px, rasterize_rect_mask_px, rasterize_svg_rgba};
@@ -501,6 +501,10 @@ pub struct PsdSfxSpec {
     pub halo_color: String,
     #[serde(default)]
     pub halo_radius_px: u32,
+    #[serde(default)]
+    pub halo_style: SfxHaloStyle,
+    #[serde(default = "default_true")]
+    pub allow_auto_invert: bool,
 }
 
 fn default_white_hex() -> String {
@@ -540,10 +544,24 @@ fn compose_five_layer_document(
     let mut sfx_and_figure_nodes: Vec<PsdNode> = Vec::new();
     let mut frame_nodes: Vec<PsdNode> = Vec::new();
 
-    let mut total_protrusion_halo_mask = BinaryMask::empty(w, h);
+    let mut total_frame_knockout_mask = BinaryMask::empty(w, h);
+    let mut total_white_halo_mask = BinaryMask::empty(w, h);
     let mut has_any_knockout = false;
 
+    // Precompute polygon masks for all non-figure panels so protrusion micro-intrusion
+    // detection can inspect neighbor panel interiors before emitting white knockout halos.
+    let mut precomputed_poly_masks: Vec<(String, Option<String>, Option<BinaryMask>)> =
+        Vec::with_capacity(manifest.panels.len());
     for panel in &manifest.panels {
+        if panel.role.as_deref() == Some("figure") {
+            precomputed_poly_masks.push((panel.id.clone(), panel.role.clone(), None));
+        } else {
+            let pm = rasterize_polygon_mask_px(&panel.polygon_points_px, w, h)?;
+            precomputed_poly_masks.push((panel.id.clone(), panel.role.clone(), Some(pm)));
+        }
+    }
+
+    for (panel_idx, panel) in manifest.panels.iter().enumerate() {
         let art_rgba = match &panel.art_image_path {
             Some(path) if Path::new(path).exists() => load_and_place_image_in_bounds(
                 path,
@@ -568,12 +586,26 @@ fn compose_five_layer_document(
         };
 
         if panel.role.as_deref() == Some("figure") {
-            composite_over(&mut merged, &art_rgba);
+            let figure_rgba = if let Some(prot) = &panel.protrusion {
+                if let Some(p) = &prot.birefnet_mask_path {
+                    if Path::new(p).exists() {
+                        let fg = load_mask_in_bounds(p, panel.generation_bounds_px, w, h)?;
+                        apply_mask_to_rgba(&art_rgba, &fg)
+                    } else {
+                        art_rgba
+                    }
+                } else {
+                    art_rgba
+                }
+            } else {
+                art_rgba
+            };
+            composite_over(&mut merged, &figure_rgba);
             sfx_and_figure_nodes.push(PsdNode::PixelLayer {
                 name: format!("figure_{}", panel.id),
                 top: 0,
                 left: 0,
-                image: art_rgba,
+                image: figure_rgba,
                 mask: None,
                 visible: true,
                 opacity: 255,
@@ -581,7 +613,11 @@ fn compose_five_layer_document(
             continue;
         }
 
-        let poly_mask = rasterize_polygon_mask_px(&panel.polygon_points_px, w, h)?;
+        let poly_mask = precomputed_poly_masks[panel_idx]
+            .2
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| BinaryMask::empty(w, h));
         let clipped_art = apply_mask_to_rgba(&art_rgba, &poly_mask);
         composite_over(&mut merged, &clipped_art);
 
@@ -617,17 +653,65 @@ fn compose_five_layer_document(
                 }
                 _ => None,
             };
-            let cutout_mask = extract_protrusion_cutout(
+            let full_fg = match &sam3_opt {
+                Some(sam3) => birefnet_fg.intersect(sam3)?,
+                None => birefnet_fg.clone(),
+            };
+            let mut cutout_mask = extract_protrusion_cutout(
                 &poly_mask,
                 &allowed_band,
                 &birefnet_fg,
                 sam3_opt.as_ref(),
             )?;
-            let cutout_rgba = apply_mask_to_rgba(&art_rgba, &cutout_mask);
+
+            // Clip shallow micro-intrusions (< 4.5% page width or < 2.5% of neighbor panel area)
+            // cleanly outside neighbor panel borders so accidental ear/hair slivers do not look
+            // like cutout debris poking into the upper/adjacent panel, while intentional deep
+            // cross-panel breakouts remain untouched.
+            let min_penetration_px = (w as f64) * 0.045;
+            let border_guard_px = ((w as f64) * 0.003).round().max(2.0) as u32;
+            for (other_id, other_role, other_poly_opt) in &precomputed_poly_masks {
+                if other_id == &panel.id || other_role.as_deref() == Some("figure") {
+                    continue;
+                }
+                let Some(other_poly) = other_poly_opt else {
+                    continue;
+                };
+                let intrusion = cutout_mask.intersect(other_poly)?;
+                let intrusion_stats = intrusion.stats();
+                if intrusion_stats.foreground_pixels == 0 {
+                    continue;
+                }
+                let other_stats = other_poly.stats();
+                let area_share = (intrusion_stats.foreground_pixels as f64)
+                    / (other_stats.foreground_pixels.max(1) as f64);
+                let penetration_px = intrusion_stats
+                    .normalized_bbox
+                    .map(|bb| {
+                        let iw = (bb[2] - bb[0]) * (w as f64);
+                        let ih = (bb[3] - bb[1]) * (h as f64);
+                        iw.min(ih)
+                    })
+                    .unwrap_or(0.0);
+                if area_share < 0.025 || penetration_px < min_penetration_px {
+                    let guarded_other = other_poly.dilate(border_guard_px);
+                    cutout_mask = cutout_mask.subtract(&guarded_other)?;
+                }
+            }
+
             let halo_mask = cutout_mask.dilate(prot.frame_knockout_halo_px);
+            // White halo strictly surrounds the exterior breakout silhouette without slicing
+            // inward across the subject's own face/hair/limbs or the owning panel's interior.
+            let white_halo_mask = halo_mask.subtract(&full_fg)?.subtract(&poly_mask)?;
+            // Bridge the subject cutout 2px inward along the breakout seam so limbs/ears/hair
+            // cross the knocked-out frame stroke continuously with zero 1px seam gap.
+            let seam_bridge = full_fg.intersect(&cutout_mask.dilate(2))?;
+            let render_cutout_mask = cutout_mask.union(&seam_bridge)?;
+            let cutout_rgba = apply_mask_to_rgba(&art_rgba, &render_cutout_mask);
             if halo_mask.data.iter().any(|&v| v != 0) {
                 has_any_knockout = true;
-                total_protrusion_halo_mask = total_protrusion_halo_mask.union(&halo_mask)?;
+                total_frame_knockout_mask = total_frame_knockout_mask.union(&halo_mask)?;
+                total_white_halo_mask = total_white_halo_mask.union(&white_halo_mask)?;
             }
             sfx_and_figure_nodes.push(PsdNode::PixelLayer {
                 name: format!("protrusion_{}", panel.id),
@@ -644,7 +728,7 @@ fn compose_five_layer_document(
     // --- 4. Panel_Frames (independent frame strokes + non-destructive knockout layer mask & white halo) ---
     let frame_knockout_mask = if has_any_knockout {
         // White (255) keeps frame visible; Black (0) non-destructively knocks out halo intersection
-        Some(total_protrusion_halo_mask.invert())
+        Some(total_frame_knockout_mask.invert())
     } else {
         None
     };
@@ -653,7 +737,7 @@ fn compose_five_layer_document(
         let mut halo_layer = RgbaImage::new(w, h);
         for y in 0..h {
             for x in 0..w {
-                if total_protrusion_halo_mask.get(x, y) {
+                if total_white_halo_mask.get(x, y) {
                     halo_layer.put_pixel(x, y, Rgba([255, 255, 255, 255]));
                 }
             }
@@ -730,7 +814,17 @@ fn compose_five_layer_document(
                 RgbaImage::new(w, h)
             }
         } else if let Some(svg) = &sfx.glyph_svg {
-            render_sfx_rgba_from_svg(svg, w, h, &sfx.halo_color, sfx.halo_radius_px)?
+            let backdrop_luma = sample_mean_luma_in_bounds(&merged, sfx.bounds_px);
+            render_sfx_rgba_from_svg_styled(
+                svg,
+                w,
+                h,
+                &sfx.halo_color,
+                sfx.halo_radius_px,
+                sfx.halo_style,
+                Some(backdrop_luma),
+                sfx.allow_auto_invert,
+            )?
         } else {
             RgbaImage::new(w, h)
         };
@@ -915,6 +1009,16 @@ pub struct SfxRgbaManifest {
     pub halo_color: String,
     #[serde(default)]
     pub halo_radius_px: u32,
+    #[serde(default)]
+    pub halo_style: SfxHaloStyle,
+    #[serde(default)]
+    pub backdrop_luma: Option<f32>,
+    #[serde(default)]
+    pub backdrop_image_path: Option<String>,
+    #[serde(default)]
+    pub backdrop_sample_norm_bounds: Option<[f64; 4]>,
+    #[serde(default = "default_true")]
+    pub allow_auto_invert: bool,
 }
 
 pub fn render_sfx_rgba_from_manifest(
@@ -924,6 +1028,33 @@ pub fn render_sfx_rgba_from_manifest(
     let w = manifest.width_px.max(1);
     let h = manifest.height_px.max(1);
     let _ = parse_hex_rgb(&manifest.halo_color);
+    let resolved_backdrop_luma = if manifest.backdrop_luma.is_some() {
+        manifest.backdrop_luma
+    } else if let Some(bg_path) = manifest.backdrop_image_path.as_deref() {
+        if Path::new(bg_path).exists() {
+            if let Ok(bg_img) = image::open(bg_path) {
+                let bg_rgba = bg_img.to_rgba8();
+                let (bw, bh) = bg_rgba.dimensions();
+                let norm = manifest
+                    .backdrop_sample_norm_bounds
+                    .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                let sample_bounds = [
+                    norm[0].clamp(0.0, 1.0) * (bw as f64),
+                    norm[1].clamp(0.0, 1.0) * (bh as f64),
+                    norm[2].clamp(0.0, 1.0) * (bw as f64),
+                    norm[3].clamp(0.0, 1.0) * (bh as f64),
+                ];
+                Some(sample_mean_luma_in_bounds(&bg_rgba, sample_bounds))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let out_img = if manifest.stage == "clean" {
         let src_path = manifest
             .source_image_path
@@ -937,13 +1068,29 @@ pub fn render_sfx_rgba_from_manifest(
         } else {
             src
         };
-        render_sfx_rgba_from_stylized_image(&resized, &manifest.halo_color, manifest.halo_radius_px)?
+        render_sfx_rgba_from_stylized_image_styled(
+            &resized,
+            &manifest.halo_color,
+            manifest.halo_radius_px,
+            manifest.halo_style,
+            resolved_backdrop_luma,
+            manifest.allow_auto_invert,
+        )?
     } else {
         let svg = manifest
             .glyph_svg
             .as_deref()
             .ok_or_else(|| "draft stage requires glyphSvg".to_string())?;
-        render_sfx_rgba_from_svg(svg, w, h, &manifest.halo_color, manifest.halo_radius_px)?
+        render_sfx_rgba_from_svg_styled(
+            svg,
+            w,
+            h,
+            &manifest.halo_color,
+            manifest.halo_radius_px,
+            manifest.halo_style,
+            resolved_backdrop_luma,
+            manifest.allow_auto_invert,
+        )?
     };
     out_img
         .save(out_png_path)
@@ -958,4 +1105,291 @@ pub fn compute_mask_stats_from_file(path: &Path) -> Result<MaskStats, String> {
         .to_luma8();
     let mask = BinaryMask::from_gray_image(&img, 128);
     Ok(mask.stats())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+
+    #[test]
+    fn protrusion_halo_never_slices_interior_subject_at_border_seam() {
+        let tmp = env::temp_dir().join(format!(
+            "guruguru_protrusion_seam_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let art_path = tmp.join("art.png");
+        let mask_path = tmp.join("fg_mask.png");
+
+        // 80x80 artwork: dark crimson subject spanning x=30..50, y=5..75 (crosses top border y=25)
+        let mut art = RgbaImage::from_pixel(80, 80, Rgba([40, 40, 60, 255]));
+        let mut fg = image::GrayImage::from_pixel(80, 80, image::Luma([0]));
+        for y in 5..75 {
+            for x in 30..50 {
+                art.put_pixel(x, y, Rgba([180, 20, 30, 255]));
+                fg.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        art.save(&art_path).unwrap();
+        fg.save(&mask_path).unwrap();
+
+        let manifest = PsdExportManifest {
+            width_px: 100,
+            height_px: 100,
+            dpi: 350,
+            tone_mode: ToneMode::Color,
+            panels: vec![PsdPanelSpec {
+                id: "p_hero".to_string(),
+                polygon_points_px: vec![
+                    [10.0, 35.0],
+                    [90.0, 35.0],
+                    [90.0, 90.0],
+                    [10.0, 90.0],
+                ],
+                generation_bounds_px: [10.0, 10.0, 90.0, 90.0],
+                art_image_path: Some(art_path.to_string_lossy().to_string()),
+                frame_stroke_svg: None,
+                role: None,
+                protrusion: Some(PsdProtrusionSpec {
+                    allowed_bounds_px: [10.0, 10.0, 90.0, 90.0],
+                    frame_knockout_halo_px: 8,
+                    birefnet_mask_path: Some(mask_path.to_string_lossy().to_string()),
+                    sam3_pawn_mask_path: None,
+                }),
+            }],
+            sfx_items: vec![],
+            balloons: vec![],
+            texts: vec![],
+        };
+
+        let (merged, _tree) = compose_five_layer_document(&manifest).unwrap();
+        // Subject spans x=40..60 in page coordinates (10 + 30..50), y=15..85 across border y=35.
+        // At y=34 (outside), y=35 (border seam), y=37 and y=40 (inside panel within halo=8px),
+        // the subject pixel at x=50 MUST stay crimson — NEVER sliced by a white halo stripe!
+        for y in [20u32, 34, 35, 36, 38, 41] {
+            let px = merged.get_pixel(50, y).0;
+            assert!(
+                px[0] > 140 && px[1] < 60 && px[2] < 60,
+                "Expected unbroken crimson subject at (50, {y}), got RGBA={px:?}"
+            );
+        }
+        // Outside the subject on the exterior side (x=37, y=25 — 3px left of x=40, inside halo=8px),
+        // white knockout halo should be white.
+        let halo_px = merged.get_pixel(37, 25).0;
+        assert_eq!(halo_px, [255, 255, 255, 255]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn protrusion_clips_shallow_micro_intrusion_into_neighbor_panel_but_keeps_gutter_breakout() {
+        let tmp = env::temp_dir().join(format!(
+            "guruguru_protrusion_micro_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let top_art_path = tmp.join("top_art.png");
+        let bot_art_path = tmp.join("bot_art.png");
+        let bot_mask_path = tmp.join("bot_fg.png");
+
+        // Canvas 200x200:
+        // Upper panel y=10..80 (solid navy blue), gutter y=80..90 (10px),
+        // Lower panel y=90..190, overscan top starts at y=74 (pokes 6px into upper panel = 3% of width < 4.5%).
+        let top_art = RgbaImage::from_pixel(160, 70, Rgba([20, 40, 120, 255]));
+        top_art.save(&top_art_path).unwrap();
+
+        let mut bot_art = RgbaImage::from_pixel(160, 116, Rgba([50, 50, 50, 255]));
+        let mut bot_fg = image::GrayImage::from_pixel(160, 116, image::Luma([0]));
+        // Narrow ear tip pokes from y=0..116 (page y=74..190) at x=75..85 (page x=95..105)
+        for y in 0..116 {
+            for x in 75..85 {
+                bot_art.put_pixel(x, y, Rgba([220, 30, 30, 255]));
+                bot_fg.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        bot_art.save(&bot_art_path).unwrap();
+        bot_fg.save(&bot_mask_path).unwrap();
+
+        let manifest = PsdExportManifest {
+            width_px: 200,
+            height_px: 200,
+            dpi: 350,
+            tone_mode: ToneMode::Color,
+            panels: vec![
+                PsdPanelSpec {
+                    id: "upper".to_string(),
+                    polygon_points_px: vec![
+                        [20.0, 10.0],
+                        [180.0, 10.0],
+                        [180.0, 80.0],
+                        [20.0, 80.0],
+                    ],
+                    generation_bounds_px: [20.0, 10.0, 180.0, 80.0],
+                    art_image_path: Some(top_art_path.to_string_lossy().to_string()),
+                    frame_stroke_svg: None,
+                    role: None,
+                    protrusion: None,
+                },
+                PsdPanelSpec {
+                    id: "lower".to_string(),
+                    polygon_points_px: vec![
+                        [20.0, 90.0],
+                        [180.0, 90.0],
+                        [180.0, 190.0],
+                        [20.0, 190.0],
+                    ],
+                    generation_bounds_px: [20.0, 74.0, 180.0, 190.0],
+                    art_image_path: Some(bot_art_path.to_string_lossy().to_string()),
+                    frame_stroke_svg: None,
+                    role: None,
+                    protrusion: Some(PsdProtrusionSpec {
+                        allowed_bounds_px: [20.0, 74.0, 180.0, 190.0],
+                        frame_knockout_halo_px: 4,
+                        birefnet_mask_path: Some(bot_mask_path.to_string_lossy().to_string()),
+                        sam3_pawn_mask_path: None,
+                    }),
+                },
+            ],
+            sfx_items: vec![],
+            balloons: vec![],
+            texts: vec![],
+        };
+
+        let (merged, _tree) = compose_five_layer_document(&manifest).unwrap();
+        // Inside upper panel at (100, 76), the micro-intrusion MUST be clipped so upper panel stays navy blue!
+        let upper_px = merged.get_pixel(100, 76).0;
+        assert!(
+            upper_px[2] > 90 && upper_px[0] < 60,
+            "Expected clipped upper panel navy pixel at (100, 76), got {upper_px:?}"
+        );
+        // Inside gutter at (100, 85), the breakout crimson subject MUST still appear!
+        let gutter_px = merged.get_pixel(100, 85).0;
+        assert!(
+            gutter_px[0] > 180 && gutter_px[2] < 60,
+            "Expected crimson breakout in gutter at (100, 85), got {gutter_px:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn protrusion_preserves_intentional_deep_cross_panel_breakout() {
+        let tmp = env::temp_dir().join(format!(
+            "guruguru_protrusion_deep_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let top_art_path = tmp.join("top_art.png");
+        let bot_art_path = tmp.join("bot_art.png");
+        let bot_mask_path = tmp.join("bot_fg.png");
+
+        let top_art = RgbaImage::from_pixel(160, 70, Rgba([20, 40, 120, 255]));
+        top_art.save(&top_art_path).unwrap();
+
+        // Deep overscan y=45..190 (pokes 35px into upper panel = 17.5% width, width 40px -> >12% upper area)
+        let mut bot_art = RgbaImage::from_pixel(160, 145, Rgba([50, 50, 50, 255]));
+        let mut bot_fg = image::GrayImage::from_pixel(160, 145, image::Luma([0]));
+        for y in 0..145 {
+            for x in 60..100 {
+                bot_art.put_pixel(x, y, Rgba([220, 30, 30, 255]));
+                bot_fg.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        bot_art.save(&bot_art_path).unwrap();
+        bot_fg.save(&bot_mask_path).unwrap();
+
+        let manifest = PsdExportManifest {
+            width_px: 200,
+            height_px: 200,
+            dpi: 350,
+            tone_mode: ToneMode::Color,
+            panels: vec![
+                PsdPanelSpec {
+                    id: "upper".to_string(),
+                    polygon_points_px: vec![
+                        [20.0, 10.0],
+                        [180.0, 10.0],
+                        [180.0, 80.0],
+                        [20.0, 80.0],
+                    ],
+                    generation_bounds_px: [20.0, 10.0, 180.0, 80.0],
+                    art_image_path: Some(top_art_path.to_string_lossy().to_string()),
+                    frame_stroke_svg: None,
+                    role: None,
+                    protrusion: None,
+                },
+                PsdPanelSpec {
+                    id: "lower".to_string(),
+                    polygon_points_px: vec![
+                        [20.0, 90.0],
+                        [180.0, 90.0],
+                        [180.0, 190.0],
+                        [20.0, 190.0],
+                    ],
+                    generation_bounds_px: [20.0, 45.0, 180.0, 190.0],
+                    art_image_path: Some(bot_art_path.to_string_lossy().to_string()),
+                    frame_stroke_svg: None,
+                    role: None,
+                    protrusion: Some(PsdProtrusionSpec {
+                        allowed_bounds_px: [20.0, 45.0, 180.0, 190.0],
+                        frame_knockout_halo_px: 4,
+                        birefnet_mask_path: Some(bot_mask_path.to_string_lossy().to_string()),
+                        sam3_pawn_mask_path: None,
+                    }),
+                },
+            ],
+            sfx_items: vec![],
+            balloons: vec![],
+            texts: vec![],
+        };
+
+        let (merged, _tree) = compose_five_layer_document(&manifest).unwrap();
+        // Bold deep breakout at (100, 60) inside upper panel MUST stay crimson!
+        let deep_px = merged.get_pixel(100, 60).0;
+        assert!(
+            deep_px[0] > 180 && deep_px[2] < 60,
+            "Expected bold deep crimson breakout at (100, 60), got {deep_px:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sfx_thin_invert_and_soft_glow_produce_smooth_dark_backdrop_halos() {
+        let mut glyph_fg = RgbaImage::new(64, 64);
+        for y in 24..40 {
+            for x in 24..40 {
+                glyph_fg.put_pixel(x, y, Rgba([10, 10, 10, 255]));
+            }
+        }
+        let soft = crate::postprocess::apply_styled_halo_to_sfx(
+            &glyph_fg,
+            "#38bdf8",
+            8,
+            SfxHaloStyle::SoftGlow,
+            Some(20.0),
+            true,
+        )
+        .unwrap();
+        // Pixel right outside foreground should have smooth partial alpha (< 255, > 0)
+        let near_px = soft.get_pixel(20, 32).0;
+        assert!(near_px[3] > 0 && near_px[3] < 255, "soft glow alpha={}", near_px[3]);
+
+        // Auto on dark backdrop (< 100 luma) should invert dark ink to bright halo color
+        let inverted = crate::postprocess::apply_styled_halo_to_sfx(
+            &glyph_fg,
+            "#ffffff",
+            8,
+            SfxHaloStyle::Auto,
+            Some(25.0),
+            true,
+        )
+        .unwrap();
+        let center_px = inverted.get_pixel(32, 32).0;
+        assert_eq!(center_px, [255, 255, 255, 255]);
+        // Inner dark rim 2px outside center box should be dark, NOT flat white sticker
+        let rim_px = inverted.get_pixel(22, 32).0;
+        assert!(rim_px[0] < 40 && rim_px[3] > 150, "expected thin dark rim, got {rim_px:?}");
+    }
 }

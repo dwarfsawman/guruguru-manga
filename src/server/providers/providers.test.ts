@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { JevDecisionProvider } from "./decisionProviders";
 import {
   createFakeDecisionProvider,
   getFakeProviderCallLog,
@@ -108,5 +109,79 @@ describe("ADR-005 / ADR-007 provider contracts & fakeProvider", () => {
       (c) => c.questionId === "hands_ok",
     );
     expect(handsDiff?.numericDelta).toBeCloseTo(0.04, 6);
+  });
+
+  test("JevDecisionProvider supports OpenRouter /api/v1/decisions with typesafe/jev-1.16 wire model and multimodal state", async () => {
+    let capturedUrl = "";
+    let capturedBody: Record<string, unknown> = {};
+    const mockFetch = (async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      capturedUrl = String(input);
+      capturedBody = JSON.parse(String(init?.body ?? "{}"));
+      return Response.json({
+        model: "typesafe/jev-1.16-20261216",
+        answers: {
+          q_noul: { type: "noul", noul: 0.92 },
+          q_choice: {
+            type: "choice",
+            choice: "scifi",
+            probabilities: { scifi: 0.99, romance: 0.01 },
+            confidence: 0.99,
+          },
+          q_score: {
+            type: "score",
+            score: 1.8,
+            probabilities: { "0": 0.05, "1": 0.1, "2": 0.85 },
+            confidence: 0.9,
+          },
+        },
+      });
+    }) as typeof fetch;
+
+    const jev = new JevDecisionProvider({
+      apiKey: "test-openrouter-key",
+      useOpenRouter: true,
+      fetchFn: mockFetch,
+    });
+    const res = await jev.evaluate({
+      model: "jev-1.16.0",
+      textContext: "Audit manga panel",
+      images: [
+        {
+          label: "candidate_p1",
+          mimeType: "image/png",
+          bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+        },
+      ],
+      questions: {
+        q_noul: { type: "noul", instructions: "Clean?" },
+        q_choice: {
+          type: "choice",
+          instructions: "Genre?",
+          options: { scifi: "Sci-Fi", romance: "Romance" },
+        },
+        q_score: {
+          type: "score",
+          instructions: "Quality?",
+          rubricLevels: ["low", "medium", "high"],
+        },
+      },
+    });
+
+    expect(capturedUrl).toBe("https://openrouter.ai/api/v1/decisions");
+    expect(capturedBody.model).toBe("typesafe/jev-1.16");
+    expect(Array.isArray(capturedBody.state)).toBe(true);
+    expect(
+      res.answers.q_noul?.type === "noul" && res.answers.q_noul.yesProbability,
+    ).toBeCloseTo(0.92, 5);
+    expect(
+      res.answers.q_choice?.type === "choice" && res.answers.q_choice.choice,
+    ).toBe("scifi");
+    expect(
+      res.answers.q_score?.type === "score" &&
+        res.answers.q_score.normalizedScore,
+    ).toBeCloseTo(0.9, 5);
   });
 });

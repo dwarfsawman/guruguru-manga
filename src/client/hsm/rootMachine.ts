@@ -6,6 +6,15 @@
  * - `Ready.DraggingGizmo` / `Ready.BrushingMask` / `Ready.SavingCommand` 中に到着した SSE イベントは
  *   必ず `pendingSseEvents` キューへ保留し、`pointerup` と保存確定／競合解決／キャンセル後に合流させる。
  */
+import {
+  DEFAULT_BOOK_READER_SETTINGS,
+  canonicalReaderIndex,
+  firstReaderIndex,
+  goNextReaderIndex,
+  goPrevReaderIndex,
+  lastReaderIndex,
+  type BookReaderSettings,
+} from "../../shared/bookReaderLogic";
 import type {
   CommandEnvelope,
   CommandExecutionOutcome,
@@ -33,12 +42,51 @@ import {
 export type InteractionTool =
   "select" | "split" | "gutter" | "pawn" | "pin" | "mask";
 
+export type WorkspaceViewMode = "stage" | "grid" | "reader";
+export type InspectorTab = "script" | "pins" | "panel";
+export type ScriptScope = "page" | "episode";
+
+export interface StageLayerVisibility {
+  artwork: boolean;
+  frames: boolean;
+  pawns: boolean;
+  balloons: boolean;
+  nameText: boolean;
+  pins: boolean;
+}
+
+export interface LayoutPickerState {
+  insertAtPageNumber: number;
+  storySectionId: string | null;
+  panelCountFilter: number | null;
+}
+
+export interface ActivePinGesture {
+  pageId: string;
+  panelId: string;
+  start: [number, number];
+  current: [number, number];
+}
+
+export interface CritiquePinDraft {
+  mode: "create" | "edit";
+  pageId: string;
+  panelId: string;
+  pinId: string | null;
+  position: [number, number];
+  region: [number, number, number, number] | null;
+  instruction: string;
+  targetNoun: string;
+  resolved: boolean;
+}
+
 export type RootHsmPhase =
   | "Booting"
   | "LoadingProject"
   | "Ready.Idle"
   | "Ready.DraggingGizmo"
   | "Ready.BrushingMask"
+  | "Ready.PlacingPin"
   | "Ready.SavingCommand";
 
 export type ActiveGizmoDrag =
@@ -100,6 +148,18 @@ export interface RootHsmState {
   readonly selectedPanelId: string | null;
   readonly selectedPawnId: string | null;
   readonly tool: InteractionTool;
+  readonly workspaceView: WorkspaceViewMode;
+  readonly inspectorTab: InspectorTab;
+  readonly scriptScope: ScriptScope;
+  readonly filmstripOpen: boolean;
+  readonly layers: StageLayerVisibility;
+  readonly reader: BookReaderSettings;
+  readonly readerSettingsOpen: boolean;
+  readonly layoutPicker: LayoutPickerState | null;
+  readonly activePinGesture: ActivePinGesture | null;
+  readonly pinDraft: CritiquePinDraft | null;
+  readonly pendingDeletePageId: string | null;
+  readonly newProjectPopoverOpen: boolean;
   readonly activeDrag: ActiveGizmoDrag | null;
   readonly activeMaskStroke: MaskStroke | null;
   readonly rescueMaskStrokes: readonly MaskStroke[];
@@ -116,6 +176,30 @@ export type RootHsmEvent =
   | { type: "SELECT_PROJECT"; projectId: string }
   | { type: "SNAPSHOT_LOADED"; snapshot: ProjectSnapshot }
   | { type: "SELECT_PAGE"; pageId: string }
+  | { type: "OPEN_PAGE_IN_STAGE"; pageId: string }
+  | { type: "STEP_PAGE"; delta: -1 | 1 }
+  | { type: "FIRST_PAGE" }
+  | { type: "LAST_PAGE" }
+  | { type: "SET_WORKSPACE_VIEW"; view: WorkspaceViewMode }
+  | { type: "SET_INSPECTOR_TAB"; tab: InspectorTab }
+  | { type: "SET_SCRIPT_SCOPE"; scope: ScriptScope }
+  | { type: "TOGGLE_FILMSTRIP" }
+  | { type: "TOGGLE_LAYER"; layer: keyof StageLayerVisibility }
+  | { type: "UPDATE_READER_SETTINGS"; patch: Partial<BookReaderSettings> }
+  | { type: "TOGGLE_READER_SETTINGS_PANEL" }
+  | { type: "TOGGLE_NEW_PROJECT_POPOVER"; open?: boolean }
+  | {
+      type: "OPEN_LAYOUT_PICKER";
+      insertAtPageNumber: number;
+      storySectionId?: string | null;
+    }
+  | { type: "SET_LAYOUT_PICKER_FILTER"; panelCount: number | null }
+  | { type: "SET_LAYOUT_PICKER_SECTION"; storySectionId: string | null }
+  | { type: "CLOSE_LAYOUT_PICKER" }
+  | { type: "REORDER_PAGES"; orderedPageIds: string[] }
+  | { type: "REQUEST_DELETE_PAGE"; pageId: string }
+  | { type: "CANCEL_DELETE_PAGE" }
+  | { type: "CONFIRM_DELETE_PAGE"; pageId: string }
   | { type: "SELECT_TOOL"; tool: InteractionTool }
   | { type: "SELECT_PANEL"; panelId: string | null }
   | { type: "SELECT_PAWN"; panelId: string; pawnId: string | null }
@@ -131,6 +215,29 @@ export type RootHsmEvent =
       facing?: BodyFacing8;
     }
   | { type: "GIZMO_POINTER_UP"; pageId: string }
+  | {
+      type: "PIN_GESTURE_START";
+      pageId: string;
+      panelId: string;
+      point: [number, number];
+    }
+  | { type: "PIN_GESTURE_MOVE"; pageId: string; point: [number, number] }
+  | { type: "PIN_GESTURE_END"; pageId: string }
+  | { type: "OPEN_EXISTING_PIN"; panelId: string; pinId: string }
+  | {
+      type: "UPDATE_PIN_DRAFT";
+      instruction?: string;
+      targetNoun?: string;
+    }
+  | { type: "CANCEL_PIN_DRAFT" }
+  | { type: "COMMIT_PIN_DRAFT" }
+  | {
+      type: "TOGGLE_RESOLVE_FEEDBACK_PIN";
+      panelId: string;
+      pinId: string;
+      resolved: boolean;
+    }
+  | { type: "DELETE_FEEDBACK_PIN"; panelId: string; pinId: string }
   | {
       type: "MASK_STROKE_START";
       pageId: string;
@@ -155,6 +262,7 @@ export type RootHsmEvent =
       pageId: string;
       panelId: string;
       position: [number, number];
+      region?: [number, number, number, number];
       pawnId?: string | null;
       targetNoun?: string;
       instruction: string;
@@ -173,7 +281,13 @@ export type RootHsmEvent =
     }
   | { type: "ACTIVATE_REVISION"; slotId: string; revisionId: string }
   | { type: "CREATE_PROJECT"; title: string }
-  | { type: "CREATE_PAGE"; presetId: string }
+  | {
+      type: "CREATE_PAGE";
+      presetId?: string;
+      externalTemplateJson5?: string;
+      pageNumber?: number;
+      storySectionId?: string | null;
+    }
   | {
       type: "TRIGGER_GENERATE_PANEL";
       panelId: string;
@@ -242,6 +356,25 @@ export function createInitialRootHsmState(): RootHsmState {
     selectedPanelId: null,
     selectedPawnId: null,
     tool: "select",
+    workspaceView: "stage",
+    inspectorTab: "script",
+    scriptScope: "page",
+    filmstripOpen: true,
+    layers: {
+      artwork: true,
+      frames: true,
+      pawns: false,
+      balloons: true,
+      nameText: false,
+      pins: true,
+    },
+    reader: { ...DEFAULT_BOOK_READER_SETTINGS },
+    readerSettingsOpen: false,
+    layoutPicker: null,
+    activePinGesture: null,
+    pinDraft: null,
+    pendingDeletePageId: null,
+    newProjectPopoverOpen: false,
     activeDrag: null,
     activeMaskStroke: null,
     rescueMaskStrokes: [],
@@ -257,9 +390,42 @@ function isContinuousOrSaving(phase: RootHsmPhase): boolean {
   return (
     phase === "Ready.DraggingGizmo" ||
     phase === "Ready.BrushingMask" ||
+    phase === "Ready.PlacingPin" ||
     phase === "Ready.SavingCommand"
   );
 }
+
+function clampToPage(
+  spec: SpecPageV04,
+  point: [number, number],
+): [number, number] {
+  return [
+    Math.min(1, Math.max(0, point[0])),
+    Math.min(spec.page.height, Math.max(0, point[1])),
+  ];
+}
+
+function countAllPinsOnPage(page: PageRecord): number {
+  return page.spec.panels.reduce((sum, p) => sum + p.feedbackPins.length, 0);
+}
+
+function nextUniquePinId(page: PageRecord, panelId: string): string {
+  const existing = new Set<string>();
+  for (const p of page.spec.panels) {
+    for (const pin of p.feedbackPins) {
+      existing.add(pin.id);
+    }
+  }
+  let n = countAllPinsOnPage(page) + 1;
+  let candidate = `pin_v${page.version}_n${n}_${panelId}`;
+  while (existing.has(candidate)) {
+    n += 1;
+    candidate = `pin_v${page.version}_n${n}_${panelId}`;
+  }
+  return candidate;
+}
+
+const PIN_REGION_DRAG_MIN_SPAN = 0.015;
 
 function clampToBleed(
   spec: SpecPageV04,
@@ -575,10 +741,11 @@ export function transitionRootHsm(
       };
 
     case "SNAPSHOT_LOADED": {
-      // Never clobber an active drag or rescue mask brush mid-gesture!
+      // Never clobber an active drag, pin gesture, or rescue mask brush mid-gesture!
       if (
         state.phase === "Ready.DraggingGizmo" ||
-        state.phase === "Ready.BrushingMask"
+        state.phase === "Ready.BrushingMask" ||
+        state.phase === "Ready.PlacingPin"
       ) {
         return { nextState: state, viewPatches: [], effects: [] };
       }
@@ -599,6 +766,8 @@ export function transitionRootHsm(
       )
         ? state.selectedPanelId
         : (chosenPage?.spec.panels[0]?.id ?? null);
+      const isDifferentProject =
+        state.snapshot?.project.id !== event.snapshot.project.id;
       return {
         nextState: {
           ...state,
@@ -611,6 +780,15 @@ export function transitionRootHsm(
           selectedPawnId: null,
           activeDrag: null,
           activeMaskStroke: null,
+          activePinGesture: null,
+          pinDraft: isDifferentProject ? null : state.pinDraft,
+          pendingDeletePageId: null,
+          reader: isDifferentProject
+            ? {
+                ...state.reader,
+                direction: event.snapshot.project.readingDirection,
+              }
+            : state.reader,
           pendingSseEvents: [],
           inFlightCommandType: null,
         },
@@ -624,7 +802,8 @@ export function transitionRootHsm(
       };
     }
 
-    case "SELECT_PAGE": {
+    case "SELECT_PAGE":
+    case "OPEN_PAGE_IN_STAGE": {
       if (state.phase !== "Ready.Idle" || !state.snapshot) {
         return { nextState: state, viewPatches: [], effects: [] };
       }
@@ -634,11 +813,15 @@ export function transitionRootHsm(
       return {
         nextState: {
           ...state,
+          workspaceView:
+            event.type === "OPEN_PAGE_IN_STAGE" ? "stage" : state.workspaceView,
           activePageId: nextPage.id,
           committedPage: nextPage,
           workingPage: nextPage,
           selectedPanelId: nextPage.spec.panels[0]?.id ?? null,
           selectedPawnId: null,
+          pinDraft: null,
+          pendingDeletePageId: null,
           rescueMaskStrokes: [],
         },
         viewPatches: [
@@ -648,6 +831,346 @@ export function transitionRootHsm(
           { target: "inspector" },
         ],
         effects: [],
+      };
+    }
+
+    case "STEP_PAGE":
+    case "FIRST_PAGE":
+    case "LAST_PAGE": {
+      if (state.phase !== "Ready.Idle" || !state.snapshot) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const pages = state.snapshot.pages;
+      if (pages.length === 0) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const currentIdx = Math.max(
+        0,
+        pages.findIndex((p) => p.id === state.activePageId),
+      );
+      let nextIdx: number;
+      if (event.type === "FIRST_PAGE") {
+        nextIdx =
+          state.workspaceView === "reader"
+            ? firstReaderIndex(pages.length, state.reader)
+            : 0;
+      } else if (event.type === "LAST_PAGE") {
+        nextIdx =
+          state.workspaceView === "reader"
+            ? lastReaderIndex(pages.length, state.reader)
+            : pages.length - 1;
+      } else if (state.workspaceView === "reader") {
+        nextIdx =
+          event.delta > 0
+            ? goNextReaderIndex(currentIdx, pages.length, state.reader)
+            : goPrevReaderIndex(currentIdx, pages.length, state.reader);
+      } else {
+        nextIdx = Math.max(
+          0,
+          Math.min(pages.length - 1, currentIdx + event.delta),
+        );
+      }
+      const nextPage = pages[nextIdx]!;
+      if (nextPage.id === state.activePageId) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      return {
+        nextState: {
+          ...state,
+          activePageId: nextPage.id,
+          committedPage: nextPage,
+          workingPage: nextPage,
+          selectedPanelId: nextPage.spec.panels[0]?.id ?? null,
+          selectedPawnId: null,
+          pinDraft: null,
+          pendingDeletePageId: null,
+          rescueMaskStrokes: [],
+        },
+        viewPatches: [
+          { target: "toolbar" },
+          { target: "stage" },
+          { target: "mask-canvas" },
+          { target: "inspector" },
+        ],
+        effects: [],
+      };
+    }
+
+    case "SET_WORKSPACE_VIEW": {
+      if (state.phase !== "Ready.Idle") {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      return {
+        nextState: {
+          ...state,
+          workspaceView: event.view,
+          readerSettingsOpen:
+            event.view === "reader" ? state.readerSettingsOpen : false,
+          pinDraft: event.view === "stage" ? state.pinDraft : null,
+          pendingDeletePageId: null,
+        },
+        viewPatches: [
+          { target: "toolbar" },
+          { target: "stage" },
+          { target: "inspector" },
+        ],
+        effects: [],
+      };
+    }
+
+    case "SET_INSPECTOR_TAB": {
+      return {
+        nextState: { ...state, inspectorTab: event.tab },
+        viewPatches: [{ target: "inspector" }],
+        effects: [],
+      };
+    }
+
+    case "SET_SCRIPT_SCOPE": {
+      return {
+        nextState: { ...state, scriptScope: event.scope },
+        viewPatches: [{ target: "inspector" }],
+        effects: [],
+      };
+    }
+
+    case "TOGGLE_FILMSTRIP": {
+      return {
+        nextState: { ...state, filmstripOpen: !state.filmstripOpen },
+        viewPatches: [{ target: "toolbar" }, { target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "TOGGLE_LAYER": {
+      return {
+        nextState: {
+          ...state,
+          layers: {
+            ...state.layers,
+            [event.layer]: !state.layers[event.layer],
+          },
+        },
+        viewPatches: [{ target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "UPDATE_READER_SETTINGS": {
+      const nextReader: BookReaderSettings = {
+        ...state.reader,
+        ...event.patch,
+        spreadStartIndex: Math.max(
+          1,
+          Math.floor(
+            event.patch.spreadStartIndex ?? state.reader.spreadStartIndex,
+          ),
+        ),
+      };
+      const pages = state.snapshot?.pages ?? [];
+      let nextPage = state.committedPage;
+      let nextActiveId = state.activePageId;
+      if (pages.length > 0 && state.workspaceView === "reader") {
+        const curIdx = Math.max(
+          0,
+          pages.findIndex((p) => p.id === state.activePageId),
+        );
+        const canonIdx = canonicalReaderIndex(curIdx, pages.length, nextReader);
+        nextPage = pages[canonIdx] ?? nextPage;
+        nextActiveId = nextPage?.id ?? nextActiveId;
+      }
+      return {
+        nextState: {
+          ...state,
+          reader: nextReader,
+          activePageId: nextActiveId,
+          committedPage: nextPage,
+          workingPage: nextPage,
+        },
+        viewPatches: [{ target: "toolbar" }, { target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "TOGGLE_READER_SETTINGS_PANEL": {
+      return {
+        nextState: {
+          ...state,
+          readerSettingsOpen: !state.readerSettingsOpen,
+        },
+        viewPatches: [{ target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "TOGGLE_NEW_PROJECT_POPOVER": {
+      return {
+        nextState: {
+          ...state,
+          newProjectPopoverOpen:
+            event.open !== undefined
+              ? event.open
+              : !state.newProjectPopoverOpen,
+        },
+        viewPatches: [{ target: "toolbar" }],
+        effects: [],
+      };
+    }
+
+    case "OPEN_LAYOUT_PICKER": {
+      if (state.phase !== "Ready.Idle" || !state.snapshot) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const total = state.snapshot.pages.length;
+      const insertAt = Math.max(
+        1,
+        Math.min(total + 1, Math.floor(event.insertAtPageNumber)),
+      );
+      const neighbor =
+        state.snapshot.pages[Math.max(0, insertAt - 2)] ??
+        state.committedPage ??
+        state.snapshot.pages[0] ??
+        null;
+      const storySectionId =
+        event.storySectionId !== undefined
+          ? event.storySectionId
+          : (neighbor?.storySectionId ??
+            state.snapshot.storySections[0]?.id ??
+            null);
+      return {
+        nextState: {
+          ...state,
+          layoutPicker: {
+            insertAtPageNumber: insertAt,
+            storySectionId,
+            panelCountFilter: null,
+          },
+          pinDraft: null,
+          pendingDeletePageId: null,
+        },
+        viewPatches: [{ target: "toolbar" }, { target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "SET_LAYOUT_PICKER_FILTER": {
+      if (!state.layoutPicker) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      return {
+        nextState: {
+          ...state,
+          layoutPicker: {
+            ...state.layoutPicker,
+            panelCountFilter: event.panelCount,
+          },
+        },
+        viewPatches: [{ target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "SET_LAYOUT_PICKER_SECTION": {
+      if (!state.layoutPicker) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      return {
+        nextState: {
+          ...state,
+          layoutPicker: {
+            ...state.layoutPicker,
+            storySectionId: event.storySectionId,
+          },
+        },
+        viewPatches: [{ target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "CLOSE_LAYOUT_PICKER": {
+      if (!state.layoutPicker) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      return {
+        nextState: { ...state, layoutPicker: null },
+        viewPatches: [{ target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "REORDER_PAGES": {
+      if (state.phase !== "Ready.Idle" || !activeProjectId || !state.snapshot) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const currentOrder = state.snapshot.pages.map((p) => p.id);
+      if (
+        event.orderedPageIds.length !== currentOrder.length ||
+        event.orderedPageIds.every((id, idx) => id === currentOrder[idx])
+      ) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const command: MangaCommand = {
+        type: "reorder-pages",
+        projectId: activeProjectId,
+        orderedPageIds: event.orderedPageIds,
+      };
+      return {
+        nextState: {
+          ...state,
+          phase: "Ready.SavingCommand",
+          inFlightCommandType: command.type,
+          pendingDeletePageId: null,
+        },
+        viewPatches: [{ target: "toolbar" }],
+        effects: [
+          { type: "POST_COMMAND", envelope: { actor: "human", command } },
+        ],
+      };
+    }
+
+    case "REQUEST_DELETE_PAGE": {
+      if (state.phase !== "Ready.Idle") {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      return {
+        nextState: { ...state, pendingDeletePageId: event.pageId },
+        viewPatches: [{ target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "CANCEL_DELETE_PAGE": {
+      if (!state.pendingDeletePageId) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      return {
+        nextState: { ...state, pendingDeletePageId: null },
+        viewPatches: [{ target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "CONFIRM_DELETE_PAGE": {
+      if (state.phase !== "Ready.Idle" || !activeProjectId) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const command: MangaCommand = {
+        type: "delete-page",
+        projectId: activeProjectId,
+        pageId: event.pageId,
+      };
+      return {
+        nextState: {
+          ...state,
+          phase: "Ready.SavingCommand",
+          inFlightCommandType: command.type,
+          pendingDeletePageId: null,
+          pinDraft: null,
+        },
+        viewPatches: [{ target: "toolbar" }, { target: "stage" }],
+        effects: [
+          { type: "POST_COMMAND", envelope: { actor: "human", command } },
+        ],
       };
     }
 
@@ -967,11 +1490,347 @@ export function transitionRootHsm(
       };
     }
 
+    case "PIN_GESTURE_START": {
+      if (
+        state.phase !== "Ready.Idle" ||
+        !state.committedPage ||
+        state.committedPage.id !== event.pageId
+      ) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const pt = clampToPage(state.committedPage.spec, event.point);
+      return {
+        nextState: {
+          ...state,
+          phase: "Ready.PlacingPin",
+          selectedPanelId: event.panelId,
+          pinDraft: null,
+          activePinGesture: {
+            pageId: event.pageId,
+            panelId: event.panelId,
+            start: pt,
+            current: pt,
+          },
+          notice: null,
+        },
+        viewPatches: [{ target: "stage" }, { target: "inspector" }],
+        effects: [],
+      };
+    }
+
+    case "PIN_GESTURE_MOVE": {
+      if (
+        state.phase !== "Ready.PlacingPin" ||
+        !state.activePinGesture ||
+        !state.committedPage ||
+        state.committedPage.id !== event.pageId
+      ) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const pt = clampToPage(state.committedPage.spec, event.point);
+      return {
+        nextState: {
+          ...state,
+          activePinGesture: {
+            ...state.activePinGesture,
+            current: pt,
+          },
+        },
+        viewPatches: [{ target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "PIN_GESTURE_END": {
+      if (
+        state.phase !== "Ready.PlacingPin" ||
+        !state.activePinGesture ||
+        !state.committedPage
+      ) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const g = state.activePinGesture;
+      const dx = Math.abs(g.current[0] - g.start[0]);
+      const dy = Math.abs(g.current[1] - g.start[1]);
+      const isRegion =
+        dx >= PIN_REGION_DRAG_MIN_SPAN && dy >= PIN_REGION_DRAG_MIN_SPAN;
+      const region: [number, number, number, number] | null = isRegion
+        ? [
+            Math.min(g.start[0], g.current[0]),
+            Math.min(g.start[1], g.current[1]),
+            Math.max(g.start[0], g.current[0]),
+            Math.max(g.start[1], g.current[1]),
+          ]
+        : null;
+      const position: [number, number] = region
+        ? [(region[0] + region[2]) * 0.5, (region[1] + region[3]) * 0.5]
+        : g.start;
+      const needSync = shouldSyncAfterDrainingSse(
+        state.pendingSseEvents,
+        activeProjectId,
+        state.activePageId,
+        state.committedPage.version,
+      );
+      return {
+        nextState: {
+          ...state,
+          phase: "Ready.Idle",
+          activePinGesture: null,
+          pendingSseEvents: [],
+          selectedPanelId: g.panelId,
+          pinDraft: {
+            mode: "create",
+            pageId: g.pageId,
+            panelId: g.panelId,
+            pinId: null,
+            position,
+            region,
+            instruction: "",
+            targetNoun: "",
+            resolved: false,
+          },
+        },
+        viewPatches: [
+          { target: "toolbar" },
+          { target: "stage" },
+          { target: "inspector" },
+        ],
+        effects:
+          needSync && activeProjectId
+            ? [{ type: "FETCH_PROJECT_SNAPSHOT", projectId: activeProjectId }]
+            : [],
+      };
+    }
+
+    case "OPEN_EXISTING_PIN": {
+      if (state.phase !== "Ready.Idle" || !state.committedPage) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const panel = state.committedPage.spec.panels.find(
+        (p) => p.id === event.panelId,
+      );
+      const pin = panel?.feedbackPins.find((item) => item.id === event.pinId);
+      if (!panel || !pin) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      return {
+        nextState: {
+          ...state,
+          selectedPanelId: panel.id,
+          pinDraft: {
+            mode: "edit",
+            pageId: state.committedPage.id,
+            panelId: panel.id,
+            pinId: pin.id,
+            position: [pin.position[0], pin.position[1]],
+            region: pin.region
+              ? [pin.region[0], pin.region[1], pin.region[2], pin.region[3]]
+              : null,
+            instruction: pin.instruction,
+            targetNoun: pin.targetNoun ?? "",
+            resolved: pin.resolved,
+          },
+        },
+        viewPatches: [{ target: "stage" }, { target: "inspector" }],
+        effects: [],
+      };
+    }
+
+    case "UPDATE_PIN_DRAFT": {
+      if (!state.pinDraft) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      return {
+        nextState: {
+          ...state,
+          pinDraft: {
+            ...state.pinDraft,
+            ...(event.instruction !== undefined
+              ? { instruction: event.instruction }
+              : {}),
+            ...(event.targetNoun !== undefined
+              ? { targetNoun: event.targetNoun }
+              : {}),
+          },
+        },
+        viewPatches: [{ target: "stage" }],
+        effects: [],
+      };
+    }
+
+    case "CANCEL_PIN_DRAFT": {
+      if (!state.pinDraft) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      return {
+        nextState: { ...state, pinDraft: null },
+        viewPatches: [{ target: "stage" }, { target: "inspector" }],
+        effects: [],
+      };
+    }
+
+    case "COMMIT_PIN_DRAFT": {
+      if (
+        state.phase !== "Ready.Idle" ||
+        !activeProjectId ||
+        !state.committedPage ||
+        !state.pinDraft
+      ) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const draft = state.pinDraft;
+      const instruction = draft.instruction.trim();
+      if (!instruction) {
+        return {
+          nextState: {
+            ...state,
+            notice: {
+              severity: "warning",
+              message: "注釈コメントを入力してから保存してください。",
+            },
+          },
+          viewPatches: [{ target: "notice" }],
+          effects: [],
+        };
+      }
+      const noun = draft.targetNoun.trim();
+      const command: MangaCommand =
+        draft.mode === "edit" && draft.pinId
+          ? {
+              type: "update-feedback-pin",
+              projectId: activeProjectId,
+              pageId: state.committedPage.id,
+              expectedVersion: state.committedPage.version,
+              panelId: draft.panelId,
+              pinId: draft.pinId,
+              instruction,
+              targetNoun: noun || null,
+              position: draft.position,
+              region: draft.region,
+            }
+          : {
+              type: "add-feedback-pin",
+              projectId: activeProjectId,
+              pageId: state.committedPage.id,
+              expectedVersion: state.committedPage.version,
+              panelId: draft.panelId,
+              pin: {
+                id: nextUniquePinId(state.committedPage, draft.panelId),
+                position: draft.position,
+                ...(draft.region ? { region: draft.region } : {}),
+                pawnId: null,
+                ...(noun ? { targetNoun: noun } : {}),
+                instruction,
+                resolved: false,
+              },
+            };
+      return {
+        nextState: {
+          ...state,
+          phase: "Ready.SavingCommand",
+          inFlightCommandType: command.type,
+          notice: null,
+        },
+        viewPatches: [{ target: "toolbar" }, { target: "stage" }],
+        effects: [
+          { type: "POST_COMMAND", envelope: { actor: "human", command } },
+        ],
+      };
+    }
+
+    case "TOGGLE_RESOLVE_FEEDBACK_PIN": {
+      if (
+        state.phase !== "Ready.Idle" ||
+        !activeProjectId ||
+        !state.committedPage
+      ) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const command: MangaCommand = {
+        type: "resolve-feedback-pin",
+        projectId: activeProjectId,
+        pageId: state.committedPage.id,
+        expectedVersion: state.committedPage.version,
+        panelId: event.panelId,
+        pinId: event.pinId,
+        resolved: event.resolved,
+      };
+      return {
+        nextState: {
+          ...state,
+          phase: "Ready.SavingCommand",
+          inFlightCommandType: command.type,
+          pinDraft:
+            state.pinDraft?.pinId === event.pinId
+              ? { ...state.pinDraft, resolved: event.resolved }
+              : state.pinDraft,
+        },
+        viewPatches: [{ target: "toolbar" }, { target: "stage" }],
+        effects: [
+          { type: "POST_COMMAND", envelope: { actor: "human", command } },
+        ],
+      };
+    }
+
+    case "DELETE_FEEDBACK_PIN": {
+      if (
+        state.phase !== "Ready.Idle" ||
+        !activeProjectId ||
+        !state.committedPage
+      ) {
+        return { nextState: state, viewPatches: [], effects: [] };
+      }
+      const command: MangaCommand = {
+        type: "remove-feedback-pin",
+        projectId: activeProjectId,
+        pageId: state.committedPage.id,
+        expectedVersion: state.committedPage.version,
+        panelId: event.panelId,
+        pinId: event.pinId,
+      };
+      return {
+        nextState: {
+          ...state,
+          phase: "Ready.SavingCommand",
+          inFlightCommandType: command.type,
+          pinDraft:
+            state.pinDraft?.pinId === event.pinId ? null : state.pinDraft,
+        },
+        viewPatches: [{ target: "toolbar" }, { target: "stage" }],
+        effects: [
+          { type: "POST_COMMAND", envelope: { actor: "human", command } },
+        ],
+      };
+    }
+
     case "POINTER_CANCEL": {
       if (
         state.phase !== "Ready.DraggingGizmo" &&
-        state.phase !== "Ready.BrushingMask"
+        state.phase !== "Ready.BrushingMask" &&
+        state.phase !== "Ready.PlacingPin"
       ) {
+        if (
+          state.pinDraft ||
+          state.layoutPicker ||
+          state.pendingDeletePageId ||
+          state.newProjectPopoverOpen
+        ) {
+          return {
+            nextState: {
+              ...state,
+              pinDraft: null,
+              layoutPicker: null,
+              pendingDeletePageId: null,
+              newProjectPopoverOpen: false,
+            },
+            viewPatches: [
+              { target: "toolbar" },
+              { target: "stage" },
+              { target: "inspector" },
+            ],
+            effects: [],
+          };
+        }
         return { nextState: state, viewPatches: [], effects: [] };
       }
       const needSync = shouldSyncAfterDrainingSse(
@@ -986,6 +1845,7 @@ export function transitionRootHsm(
           phase: "Ready.Idle",
           activeDrag: null,
           activeMaskStroke: null,
+          activePinGesture: null,
           workingPage: state.committedPage,
           pendingSseEvents: [],
         },
@@ -1017,8 +1877,9 @@ export function transitionRootHsm(
         expectedVersion: state.committedPage.version,
         panelId: event.panelId,
         pin: {
-          id: `pin_${state.committedPage.version}_${event.panelId}`,
+          id: nextUniquePinId(state.committedPage, event.panelId),
           position: event.position,
+          ...(event.region ? { region: event.region } : {}),
           pawnId: event.pawnId ?? null,
           ...(event.targetNoun ? { targetNoun: event.targetNoun } : {}),
           instruction: event.instruction,
@@ -1153,15 +2014,24 @@ export function transitionRootHsm(
       const command: MangaCommand = {
         type: "create-page",
         projectId: activeProjectId,
-        presetId: event.presetId,
+        ...(event.pageNumber !== undefined
+          ? { pageNumber: event.pageNumber }
+          : {}),
+        ...(event.storySectionId !== undefined
+          ? { storySectionId: event.storySectionId }
+          : {}),
+        ...(event.externalTemplateJson5
+          ? { externalTemplateJson5: event.externalTemplateJson5 }
+          : { presetId: event.presetId ?? "builtin:three-hero-top" }),
       };
       return {
         nextState: {
           ...state,
           phase: "Ready.SavingCommand",
+          layoutPicker: null,
           inFlightCommandType: command.type,
         },
-        viewPatches: [{ target: "toolbar" }],
+        viewPatches: [{ target: "toolbar" }, { target: "stage" }],
         effects: [
           { type: "POST_COMMAND", envelope: { actor: "human", command } },
         ],
@@ -1202,14 +2072,33 @@ export function transitionRootHsm(
     }
 
     case "COMMAND_SUCCEEDED": {
-      const updatedPage = event.outcome.page ?? state.committedPage;
-      const nextSnapshot = event.outcome.page
-        ? replacePageInSnapshot(state.snapshot, event.outcome.page)
-        : state.snapshot;
+      let nextSnapshot = state.snapshot;
+      if (nextSnapshot && event.outcome.pages) {
+        nextSnapshot = { ...nextSnapshot, pages: event.outcome.pages };
+      } else if (event.outcome.page) {
+        nextSnapshot = replacePageInSnapshot(nextSnapshot, event.outcome.page);
+      }
+
+      let updatedPage: PageRecord | null =
+        event.outcome.page ?? state.committedPage;
+      if (event.outcome.pages) {
+        if (event.outcome.commandType === "create-page" && event.outcome.page) {
+          updatedPage =
+            event.outcome.pages.find((p) => p.id === event.outcome.page!.id) ??
+            event.outcome.page;
+        } else {
+          updatedPage =
+            event.outcome.pages.find((p) => p.id === state.activePageId) ??
+            event.outcome.pages[0] ??
+            null;
+        }
+      }
+
       const nextVersion = updatedPage?.version ?? 0;
       const needSync =
         event.outcome.commandType === "create-project" ||
         event.outcome.commandType === "create-page" ||
+        event.outcome.commandType === "delete-page" ||
         event.outcome.commandType === "activate-revision" ||
         shouldSyncAfterDrainingSse(
           state.pendingSseEvents,
@@ -1242,14 +2131,32 @@ export function transitionRootHsm(
         });
       }
 
+      const pinCommands = new Set<MangaCommand["type"]>([
+        "add-feedback-pin",
+        "update-feedback-pin",
+        "remove-feedback-pin",
+        "resolve-feedback-pin",
+      ]);
+
       return {
         nextState: {
           ...state,
           phase: "Ready.Idle",
           snapshot: nextSnapshot,
-          activePageId: updatedPage?.id ?? state.activePageId,
+          activePageId: updatedPage?.id ?? null,
           committedPage: updatedPage,
           workingPage: updatedPage,
+          selectedPanelId: updatedPage?.spec.panels.some(
+            (p) => p.id === state.selectedPanelId,
+          )
+            ? state.selectedPanelId
+            : (updatedPage?.spec.panels[0]?.id ?? null),
+          layoutPicker: null,
+          pendingDeletePageId: null,
+          newProjectPopoverOpen: false,
+          pinDraft: pinCommands.has(event.outcome.commandType)
+            ? null
+            : state.pinDraft,
           pendingSseEvents: [],
           diagnostics: event.outcome.diagnostics,
           notice,

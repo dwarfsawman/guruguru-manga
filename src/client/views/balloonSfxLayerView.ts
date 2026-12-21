@@ -1,5 +1,6 @@
 /**
  * ADR-003 Passive View: Balloons & SFX SVG Preview Layer.
+ * 縦書き (`vertical-rl`) 吹き出しも枠内に収まる縦列プレビューで描画し、横はみ出しを防ぐ。
  */
 import { createSvgEl, type PassiveView } from "../core/passiveView";
 import { renderBalloonSvg } from "../../shared/balloonShape";
@@ -9,6 +10,7 @@ import { stripRubyAnnotations } from "../../shared/textLayout";
 
 export interface BalloonSfxLayerParams {
   spec: SpecPageV04;
+  visible?: boolean;
 }
 
 function toBalloonObject(b: SpecPageV04["balloons"][number]): BalloonObject {
@@ -45,6 +47,30 @@ function toBalloonObject(b: SpecPageV04["balloons"][number]): BalloonObject {
   };
 }
 
+function verticalizeChar(ch: string): string {
+  switch (ch) {
+    case "―":
+    case "—":
+    case "ー":
+    case "-":
+      return "｜";
+    case "…":
+      return "⋮";
+    case "「":
+      return "﹁";
+    case "」":
+      return "﹂";
+    case "（":
+    case "(":
+      return "︵";
+    case "）":
+    case ")":
+      return "︶";
+    default:
+      return ch;
+  }
+}
+
 export class BalloonSfxLayerView implements PassiveView<BalloonSfxLayerParams> {
   readonly el: SVGGElement;
 
@@ -57,6 +83,7 @@ export class BalloonSfxLayerView implements PassiveView<BalloonSfxLayerParams> {
 
   update(params: BalloonSfxLayerParams): void {
     this.el.innerHTML = "";
+    if (params.visible === false) return;
 
     for (const sfx of params.spec.sfx) {
       const [cx, cy] = sfx.center;
@@ -64,28 +91,22 @@ export class BalloonSfxLayerView implements PassiveView<BalloonSfxLayerParams> {
       const g = createSvgEl("g", {
         transform: `translate(${cx} ${cy}) rotate(${(sfx.rotation * 180) / Math.PI})`,
       });
-      g.appendChild(
-        createSvgEl("rect", {
-          x: -sw / 2,
-          y: -sh / 2,
-          width: sw,
-          height: sh,
-          fill: "rgba(255,255,255,0.45)",
-          stroke: sfx.stage === "clean" ? "#7c3aed" : "#64748b",
-          "stroke-width": 0.003,
-          "stroke-dasharray": "0.01 0.008",
-        }),
-      );
       const t = createSvgEl("text", {
         x: 0,
-        y: 0.012,
+        y: 0,
         "text-anchor": "middle",
-        "font-size": Math.min(sh * 0.6, 0.05),
+        "dominant-baseline": "central",
+        "font-size": Math.min(
+          sh * 0.62,
+          sw / Math.max(2, sfx.text.length * 0.9),
+          0.048,
+        ),
         fill: sfx.color,
         stroke: sfx.haloColor,
-        "stroke-width": sfx.haloWidth,
+        "stroke-width": Math.max(sfx.haloWidth, 0.008),
         "paint-order": "stroke",
-        "font-weight": "bold",
+        "stroke-linejoin": "round",
+        "font-weight": "900",
       });
       t.textContent = sfx.text;
       g.appendChild(t);
@@ -96,16 +117,85 @@ export class BalloonSfxLayerView implements PassiveView<BalloonSfxLayerParams> {
       const group = createSvgEl("g", { class: "gm-balloon" });
       const obj = toBalloonObject(balloon);
       group.innerHTML = renderBalloonSvg(obj, obj.position, obj.rotation);
-      const textEl = createSvgEl("text", {
-        x: balloon.center[0],
-        y: balloon.center[1],
-        "text-anchor": "middle",
-        "dominant-baseline": "central",
-        "font-size": balloon.fontSize,
-        fill: "#111827",
-      });
-      textEl.textContent = stripRubyAnnotations(balloon.text).slice(0, 16);
-      group.appendChild(textEl);
+
+      const plain = stripRubyAnnotations(balloon.text).trim();
+      const [bw, bh] = balloon.size;
+      const [cx, cy] = balloon.center;
+      const usableW = bw * 0.72;
+      const usableH = bh * 0.74;
+
+      if (balloon.writingMode === "vertical-rl") {
+        const chars = Array.from(plain.replace(/\r/g, ""));
+        const fs = Math.min(
+          balloon.fontSize,
+          Math.max(0.011, usableW * 0.42),
+          0.024,
+        );
+        const charStep = fs * 1.08;
+        const maxPerCol = Math.max(1, Math.floor(usableH / charStep));
+        const cols: string[][] = [];
+        let cur: string[] = [];
+        for (const ch of chars) {
+          if (ch === "\n") {
+            if (cur.length > 0) cols.push(cur);
+            cur = [];
+            continue;
+          }
+          cur.push(ch);
+          if (cur.length >= maxPerCol) {
+            cols.push(cur);
+            cur = [];
+          }
+        }
+        if (cur.length > 0) cols.push(cur);
+        const colStep = Math.min(fs * 1.18, usableW / Math.max(1, cols.length));
+        const totalW = (cols.length - 1) * colStep;
+        const startX = cx + totalW * 0.5;
+
+        cols.forEach((col, colIdx) => {
+          const x = startX - colIdx * colStep;
+          const totalH = (col.length - 1) * charStep;
+          const startY = cy - totalH * 0.5;
+          col.forEach((ch, rowIdx) => {
+            const t = createSvgEl("text", {
+              x,
+              y: startY + rowIdx * charStep,
+              "text-anchor": "middle",
+              "dominant-baseline": "central",
+              "font-size": fs,
+              fill: "#111827",
+              "font-weight": "600",
+            });
+            t.textContent = verticalizeChar(ch);
+            group.appendChild(t);
+          });
+        });
+      } else {
+        const lines = plain.split(/\r?\n/).filter(Boolean);
+        const maxLen = Math.max(1, ...lines.map((l) => l.length));
+        const fs = Math.min(
+          balloon.fontSize,
+          usableW / Math.max(2, maxLen * 0.85),
+          usableH / Math.max(1, lines.length * 1.25),
+          0.022,
+        );
+        const lineStep = fs * 1.22;
+        const startY = cy - (lines.length - 1) * lineStep * 0.5;
+        lines.forEach((line, idx) => {
+          const textEl = createSvgEl("text", {
+            x: cx,
+            y: startY + idx * lineStep,
+            "text-anchor": "middle",
+            "dominant-baseline": "central",
+            "font-size": fs,
+            fill: "#111827",
+            "font-weight": "600",
+          });
+          textEl.textContent = line;
+          group.appendChild(textEl);
+        });
+      }
+
       this.el.appendChild(group);
     }
   }

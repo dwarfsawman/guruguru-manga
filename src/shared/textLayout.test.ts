@@ -454,3 +454,180 @@ test("layoutText horizontal: ルビグリフを親文字の上側に0.5倍サイ
     "横書きルビは0.5倍スケール",
   );
 });
+
+test("parseRubySegments: 漢字直後のASCIIコードネーム《AEGIS》《WHITE RABBIT》は誤ルビ化せず保持し、明示パイプはルビ化する", () => {
+  assert.deepEqual(
+    parseRubySegments("企業連合《AEGIS》と機動兵器《WHITE RABBIT》"),
+    [{ base: "企業連合《AEGIS》と機動兵器《WHITE RABBIT》" }],
+  );
+  assert.equal(stripRubyAnnotations("企業連合《AEGIS》"), "企業連合《AEGIS》");
+  assert.deepEqual(parseRubySegments("｜企業連合《AEGIS》"), [
+    { base: "企業連合", ruby: "AEGIS" },
+  ]);
+});
+
+test("layoutText horizontal: ALICE//REBOOT は語中分割せずスラッシュ境界で折り返す", () => {
+  const charWidth = ADVANCE * (0.1 / UNITS_PER_EM);
+  const result = layoutText(fakeProvider(), content("ALICE//REBOOT"), {
+    maxWidth: charWidth * 10,
+  });
+  const firstLineY = result.glyphs[0]!.y;
+  const lines = result.glyphs.reduce<string[][]>((acc, glyph) => {
+    const index = Math.round((glyph.y - firstLineY) / (0.1 * 1.6));
+    (acc[index] ??= []).push(glyph.char);
+    return acc;
+  }, []);
+  assert.deepEqual(
+    lines.map((line) => line.join("")),
+    ["ALICE//", "REBOOT"],
+  );
+});
+
+test("layoutText vertical: 英単語(AEGIS / WHITE RABBIT)の語中分割を防ぎ、複数語英字フレーズ(RED QUEEN)のREDを縦中横に潰さない", () => {
+  const pitch = UNITS_PER_EM * (0.1 / UNITS_PER_EM);
+  const aegis = layoutText(
+    fakeProvider(),
+    content("記憶はAEGISによって", { direction: "vertical" }),
+    { maxWidth: pitch * 7 },
+  );
+  const aegisFirstX = aegis.glyphs[0]!.x;
+  const aegisCols = aegis.glyphs.reduce<string[][]>((acc, glyph) => {
+    const colIdx = Math.round((aegisFirstX - glyph.x) / (0.1 * 1.6));
+    (acc[colIdx] ??= []).push(glyph.char);
+    return acc;
+  }, []);
+  const aegisColTexts = aegisCols.map((col) => col.join(""));
+  assert.ok(
+    aegisColTexts.some((col) => col.includes("AEGIS")),
+    `AEGIS が分割されず同一列に収まること: ${JSON.stringify(aegisColTexts)}`,
+  );
+
+  const redQueen = layoutText(
+    fakeProvider(),
+    content("《RED QUEEN 起動》", { direction: "vertical" }),
+    { maxWidth: pitch * 7 },
+  );
+  const redGlyphs = redQueen.glyphs
+    .filter((g) => "RED".includes(g.char))
+    .slice(0, 3);
+  assert.equal(
+    new Set(redGlyphs.map((g) => g.y)).size,
+    3,
+    "RED QUEEN の RED は縦中横に潰さず縦積みで統一される",
+  );
+  const rqFirstX = redQueen.glyphs[0]!.x;
+  const rqCols = redQueen.glyphs.reduce<string[][]>((acc, glyph) => {
+    const colIdx = Math.round((rqFirstX - glyph.x) / (0.1 * 1.6));
+    (acc[colIdx] ??= []).push(glyph.char);
+    return acc;
+  }, []);
+  const rqColTexts = rqCols.map((col) => col.join(""));
+  assert.ok(
+    rqColTexts.some((col) => col.includes("QUEEN")),
+    `QUEEN が語中分割されないこと: ${JSON.stringify(rqColTexts)}`,
+  );
+});
+
+test("layoutText vertical: ルビ親文字(白いウサギ)は分割抑止され、極狭幅で万一分割されてもルビが二重描画されず隣列とも衝突しない", () => {
+  const size = 0.1;
+  const pitch = UNITS_PER_EM * (size / UNITS_PER_EM);
+
+  // 1) 通常折り返し幅(5文字以上)では「白いウサギ」が1列にまとまりルビは正確に1回だけ出力される
+  const normal = layoutText(
+    fakeProvider(),
+    content("これは｜白いウサギ《ホワイト・ラビット》だ。", {
+      direction: "vertical",
+      size,
+    }),
+    { maxWidth: pitch * 6 },
+  );
+  const normalRuby = normal.glyphs
+    .filter((g) => g.isRuby)
+    .map((g) => g.char)
+    .join("");
+  assert.equal(normalRuby, "ホワイト・ラビット");
+
+  // 2列目側にルビが付く場合、ルビグリフの x 座標は1列目本文の左端と衝突しない
+  const baseByCol = new Map<number, number[]>();
+  const sortedX = [
+    ...new Set(
+      normal.glyphs.filter((g) => !g.isRuby).map((g) => Number(g.x.toFixed(5))),
+    ),
+  ].sort((a, b) => b - a);
+  sortedX.forEach((x, idx) => baseByCol.set(idx, [x]));
+  if (sortedX.length >= 2) {
+    const col0LeftEdge = sortedX[0]! - size * 0.5;
+    const rubyMaxX = Math.max(
+      ...normal.glyphs.filter((g) => g.isRuby).map((g) => g.x + size * 0.25),
+    );
+    assert.ok(
+      rubyMaxX <= col0LeftEdge + 0.02,
+      `ルビが右隣列(col0)へめり込まないこと: rubyMaxX=${rubyMaxX}, col0LeftEdge=${col0LeftEdge}`,
+    );
+  }
+
+  // 2) 極端に狭い幅(3文字)で親文字が強制分割された場合でも、ルビは按分され二重出力されない
+  const narrow = layoutText(
+    fakeProvider(),
+    content("｜白いウサギ《ホワイト・ラビット》だ。", {
+      direction: "vertical",
+      size,
+    }),
+    { maxWidth: pitch * 3 },
+  );
+  const narrowRuby = narrow.glyphs
+    .filter((g) => g.isRuby)
+    .map((g) => g.char)
+    .join("");
+  assert.equal(
+    narrowRuby,
+    "ホワイト・ラビット",
+    "強制分割時もルビ文字列が重複しないこと",
+  );
+});
+
+test("layoutText vertical: 日本語文節DP改行が活用語尾・付属語の途中切断を防ぐ", () => {
+  const size = 0.1;
+  const pitch = UNITS_PER_EM * (size / UNITS_PER_EM);
+
+  const extractCols = (text: string, maxChars: number): string[] => {
+    const res = layoutText(
+      fakeProvider(),
+      content(text, { direction: "vertical", size }),
+      { maxWidth: pitch * maxChars },
+    );
+    const cols = new Map<number, string[]>();
+    for (const g of res.glyphs) {
+      if (g.isRuby) continue;
+      const key = Math.round(g.x * 10000);
+      (cols.get(key) ?? cols.set(key, []).get(key)!).push(g.char);
+    }
+    return [...cols.entries()]
+      .sort((a, b) => b[0] - a[0])
+      .map(([, chars]) => chars.join(""));
+  };
+
+  const cols1 = extractCols("もう戦わなくていい。", 8);
+  assert.ok(
+    !cols1.some((c) => c.endsWith("戦わなく")),
+    `戦わなく/ていい に割れないこと: ${JSON.stringify(cols1)}`,
+  );
+
+  const cols2 = extractCols("追加料金じゃ足りないな。", 7);
+  assert.ok(
+    !cols2.some((c) => c.endsWith("足")),
+    `足/りないな に割れないこと: ${JSON.stringify(cols2)}`,
+  );
+
+  const cols3 = extractCols("今、解析が完了しました。", 7);
+  assert.ok(
+    !cols3.some((c) => c.endsWith("完了しま")),
+    `完了しま/した に割れないこと: ${JSON.stringify(cols3)}`,
+  );
+
+  const cols4 = extractCols("禁制知性体の違法起動により拘束する。", 8);
+  assert.ok(
+    !cols4.some((c) => c.endsWith("によ")),
+    `によ/り に割れないこと: ${JSON.stringify(cols4)}`,
+  );
+});

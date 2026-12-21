@@ -31,6 +31,7 @@ import {
   orderPanelsByReadingDirection,
   runDialogueAutoLayout,
   type DialogueAutoLayoutItem,
+  type DialogueAvoidZone,
 } from "../shared/dialogueAutoLayout";
 import {
   applyNonDegradationRule,
@@ -42,6 +43,7 @@ import { findLayoutPreset, LAYOUT_PRESETS } from "../shared/layoutPresets";
 import {
   detectSharedBoundaries,
   moveBoundaryAlongNormal,
+  slantSharedBoundary,
   toEditableNameLayout,
   validateEditedNameLayout,
 } from "../shared/nameLayoutEdit";
@@ -53,6 +55,7 @@ import {
 import {
   classifyPanelRegenerationRoute,
   pageLayoutToSpecV04,
+  panelGenerationBounds,
   parseExternalTemplateJson5,
   parseSpecV04,
   serializeSpecV04,
@@ -63,7 +66,11 @@ import {
   type SpecPanelV04,
   type SpecPreflightDiagnostic,
 } from "../shared/specV04";
-import { stripRubyAnnotations } from "../shared/textLayout";
+import {
+  estimateLongestNaturalBunsetsuChars,
+  parseRubySegments,
+  stripRubyAnnotations,
+} from "../shared/textLayout";
 import { createEntityId, type MangaStore } from "./db";
 
 export class NotFoundError extends Error {
@@ -249,6 +256,19 @@ function createUnifiedDiff(
 
 const DEFAULT_AUTO_BALLOON_FONT_SIZE = 0.022;
 
+/** 半角英数字・記号は 0.65em、全角文字は 1.0em として横書き行の視覚幅（em 換算）を見積もる。 */
+function estimateHorizontalLineEm(line: string): number {
+  let em = 0;
+  for (const ch of Array.from(line)) {
+    if (/^[\u0020-\u007e]$/.test(ch)) {
+      em += 0.66;
+    } else {
+      em += 1.04;
+    }
+  }
+  return Math.max(1, em);
+}
+
 /** 台詞文字量（ルビ除去後）と形状内接率・書字方向から吹き出しのサイズバリアント候補を決定的に見積もる。 */
 function buildBalloonSizeVariants(
   text: string,
@@ -259,52 +279,64 @@ function buildBalloonSizeVariants(
   } = {},
 ): Array<{ x: number; y: number }> {
   const plain = stripRubyAnnotations(text).trim();
-  const hasRuby = text.includes("《");
-  const lines = plain
+  const hasRuby = parseRubySegments(text).some((seg) => Boolean(seg.ruby));
+  const rawLines = plain
     .split(/\r?\n/)
-    .map((line) => Array.from(line.trim()).length)
-    .filter((len) => len > 0);
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const lines = rawLines.map((line) => Array.from(line).length);
   const charCount = Math.max(
     1,
     lines.reduce((sum, len) => sum + len, 0),
   );
   const fontSize = options.fontSize ?? DEFAULT_AUTO_BALLOON_FONT_SIZE;
-  const inscribed = Math.max(
-    0.55,
-    balloonInscribedFactor(options.shape ?? "ellipse"),
-  );
-  const linePitch = fontSize * 1.58 + (hasRuby ? fontSize * 0.45 : 0);
-  const charPitch = fontSize * 1.08;
+  const shape = options.shape ?? "ellipse";
+  const inscribed = Math.max(0.6, balloonInscribedFactor(shape));
+  const linePitch = fontSize * 1.54 + (hasRuby ? fontSize * 0.45 : 0);
+  const charPitch = fontSize * 1.06;
 
   if (options.writingMode === "horizontal-tb") {
-    const longestLine = Math.max(1, ...lines, Math.min(charCount, 12));
-    const calcHoriz = (maxCharsPerRow: number, scale = 1) => {
+    const lineEms = rawLines.map(estimateHorizontalLineEm);
+    const longestEm = Math.max(1, ...lineEms);
+    const totalEm = lineEms.reduce((sum, em) => sum + em, 0);
+    const isTightBox = shape === "caption" || shape === "roundRect";
+    const padX = isTightBox ? 0.018 : 0.022;
+    const padY = isTightBox ? 0.014 : 0.018;
+    const minY = isTightBox ? 0.042 : 0.052;
+    const calcHoriz = (maxEmPerRow: number, scale = 1) => {
       const rows = Math.max(
-        lines.length,
-        lines.reduce(
-          (sum, len) => sum + Math.max(1, Math.ceil(len / maxCharsPerRow)),
+        rawLines.length || 1,
+        lineEms.reduce(
+          (sum, em) => sum + Math.max(1, Math.ceil(em / maxEmPerRow)),
           0,
         ),
       );
-      const cols = Math.min(longestLine, maxCharsPerRow);
-      const innerW = cols * charPitch * scale;
-      const innerH = rows * linePitch * scale;
+      const colsEm = Math.min(longestEm, maxEmPerRow);
+      // 1行で収まる短い英字タイトル（例: ALICE//REBOOT, 《SUBJECT A-01》）は切らずに 1 行幅を確保
+      const innerW = colsEm * fontSize * 1.12 * scale;
+      const innerH = (rows === 1 ? fontSize * 1.32 : rows * linePitch) * scale;
       return {
-        x: Math.min(0.46, Math.max(0.11, innerW / inscribed + 0.022)),
-        y: Math.min(0.28, Math.max(0.06, innerH / inscribed + 0.02)),
+        x: Math.min(0.48, Math.max(0.11, innerW / inscribed + padX)),
+        y: Math.min(0.28, Math.max(minY, innerH / inscribed + padY)),
       };
     };
+    const singleLineTarget = Math.min(18, Math.max(11, Math.ceil(totalEm + 1)));
     return [
-      calcHoriz(14, 1),
-      calcHoriz(11, 0.94),
-      calcHoriz(9, 0.85),
-      calcHoriz(7, 0.76),
+      calcHoriz(singleLineTarget, 1),
+      calcHoriz(13, 0.94),
+      calcHoriz(10, 0.86),
+      calcHoriz(8, 0.78),
     ];
   }
 
+  const isCompactCloud = shape === "cloud";
+  const minNaturalCol = Math.min(
+    11,
+    Math.max(5, estimateLongestNaturalBunsetsuChars(text)),
+  );
   const calcVertical = (maxCharsPerCol: number, scale = 1) => {
     const cols = Math.max(
-      lines.length,
+      lines.length || 1,
       lines.reduce(
         (sum, len) => sum + Math.max(1, Math.ceil(len / maxCharsPerCol)),
         0,
@@ -316,18 +348,83 @@ function buildBalloonSizeVariants(
     );
     const innerW = cols * linePitch * scale;
     const innerH = maxColChars * charPitch * scale;
+    const padX = isCompactCloud ? 0.014 : 0.018;
+    const padY = isCompactCloud ? 0.016 : 0.022;
     return {
-      x: Math.min(0.4, Math.max(0.075, innerW / inscribed + 0.018)),
-      y: Math.min(0.46, Math.max(0.095, innerH / inscribed + 0.024)),
+      x: Math.min(0.4, Math.max(0.072, innerW / inscribed + padX)),
+      y: Math.min(0.44, Math.max(0.088, innerH / inscribed + padY)),
     };
   };
 
   return [
-    calcVertical(10, 1),
-    calcVertical(7, 1),
-    calcVertical(6, 0.86),
-    calcVertical(5, 0.75),
+    calcVertical(Math.max(10, minNaturalCol), 1),
+    calcVertical(Math.max(7, minNaturalCol), 0.98),
+    calcVertical(Math.max(6, minNaturalCol - 1), 0.92),
+    calcVertical(6, 0.85),
+    calcVertical(5, 0.78),
   ];
+}
+
+/** 配置された吹き出し寸法内に収まる実効フォントサイズを高速近似（同一コマ内の極端なサイズ乖離検知用）。 */
+function estimateFittedBalloonFontSize(
+  text: string,
+  size: { x: number; y: number },
+  options: {
+    writingMode: "vertical-rl" | "horizontal-tb";
+    fontSize: number;
+    shape: SpecBalloonV04["shape"];
+  },
+): number {
+  const plain = stripRubyAnnotations(text).trim();
+  const hasRuby = parseRubySegments(text).some((seg) => Boolean(seg.ruby));
+  const rawLines = plain
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const lines = rawLines.map((line) => Array.from(line).length);
+  const inscribed = balloonInscribedFactor(options.shape);
+  const availW = Math.max(0.02, size.x * inscribed * 0.88);
+  const availH = Math.max(0.02, size.y * inscribed * 0.88);
+
+  const fits = (fs: number): boolean => {
+    const pitch = fs * (1.5 + (hasRuby ? 0.48 : 0));
+    if (options.writingMode === "horizontal-tb") {
+      const lineEms = rawLines.map(estimateHorizontalLineEm);
+      const maxEm = Math.max(1, availW / (fs * 1.06));
+      const rows = Math.max(
+        1,
+        lineEms.reduce(
+          (sum, em) => sum + Math.max(1, Math.ceil(em / maxEm)),
+          0,
+        ),
+      );
+      const neededH = rows === 1 ? fs * 1.25 : rows * pitch;
+      return neededH <= availH * 1.05;
+    }
+    const maxCharsPerCol = Math.max(1, Math.floor(availH / (fs * 1.04)));
+    const cols = Math.max(
+      1,
+      lines.reduce(
+        (sum, len) => sum + Math.max(1, Math.ceil(len / maxCharsPerCol)),
+        0,
+      ),
+    );
+    const neededW = cols * pitch;
+    return neededW <= availW * 1.05;
+  };
+
+  if (fits(options.fontSize)) return options.fontSize;
+  let lo = 0.012;
+  let hi = options.fontSize;
+  for (let i = 0; i < 6; i += 1) {
+    const mid = (lo + hi) * 0.5;
+    if (fits(mid)) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
 }
 
 function resolveBalloonShapeForItem(
@@ -406,6 +503,7 @@ function computeAimedBalloonTail(params: {
   panel: SpecPanelV04 | null;
   siblingRects: readonly SiblingBalloonRect[];
   tailWidth: number;
+  faceZones?: readonly DialogueAvoidZone[];
 }): { tip: [number, number]; width: number } | null {
   const {
     balloonId,
@@ -416,6 +514,7 @@ function computeAimedBalloonTail(params: {
     balloonStyle,
     panel,
     siblingRects,
+    faceZones = [],
   } = params;
 
   const speakerPawn =
@@ -435,85 +534,165 @@ function computeAimedBalloonTail(params: {
   }
 
   const targetPawn = speakerPawn ?? panel?.subjects[0] ?? null;
-  let localTip = initialBalloonTailTip(balloonCenter, balloonSize, orderIndex);
-
-  if (targetPawn) {
-    const headX = (targetPawn.bbox[0] + targetPawn.bbox[2]) * 0.5;
-    const headY =
-      targetPawn.bbox[1] + (targetPawn.bbox[3] - targetPawn.bbox[1]) * 0.25;
-    const dx = headX - balloonCenter.x;
-    const dy = headY - balloonCenter.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist > 1e-4) {
-      const rx = Math.max(1e-4, balloonSize.x / 2);
-      const ry = Math.max(1e-4, balloonSize.y / 2);
-      const boundary = ellipseBoundaryPoint(rx, ry, dx / dist, dy / dist);
-      const boundaryDist = Math.hypot(boundary.x, boundary.y);
-      const minReach = boundaryDist + 0.022;
-      const maxReach = Math.min(
-        boundaryDist + 0.085,
-        Math.max(balloonSize.x, balloonSize.y) * 0.85,
-      );
-      const reach = Math.min(maxReach, Math.max(minReach, dist * 0.6));
-      localTip = {
-        x: (dx / dist) * reach,
-        y: (dy / dist) * reach,
-      };
-    }
-  }
-
-  if (panel) {
-    localTip = constrainBalloonTailTipToBounds(
-      balloonCenter,
-      localTip,
-      panelBounds(panel.shape),
-      0.015,
-    );
-  }
-
   const rx = Math.max(1e-4, balloonSize.x / 2);
   const ry = Math.max(1e-4, balloonSize.y / 2);
-  let tipLen = Math.hypot(localTip.x, localTip.y);
-  if (!(tipLen > 1e-4)) return null;
+  const pBounds = panel ? panelBounds(panel.shape) : null;
+  const pGenBounds = panel ? panelGenerationBounds(panel) : null;
 
-  const dirX = localTip.x / tipLen;
-  const dirY = localTip.y / tipLen;
-  const boundary = ellipseBoundaryPoint(rx, ry, dirX, dirY);
-  const boundaryDist = Math.hypot(boundary.x, boundary.y);
+  const finalizeCandidateTip = (rawTip: {
+    x: number;
+    y: number;
+  }): { tip: [number, number]; width: number } | null => {
+    let localTip = pBounds
+      ? constrainBalloonTailTipToBounds(balloonCenter, rawTip, pBounds, 0.015)
+      : rawTip;
+    let tipLen = Math.hypot(localTip.x, localTip.y);
+    if (!(tipLen > 1e-4)) return null;
 
-  // Guard against tail piercing any sibling balloon's text/body
-  if (siblingRects.length > 1) {
-    let safeT = 1;
-    const steps = 8;
-    for (let s = 1; s <= steps; s += 1) {
-      const t = 0.35 + (0.65 * s) / steps;
-      const px = balloonCenter.x + localTip.x * t;
-      const py = balloonCenter.y + localTip.y * t;
-      if (pointHitsSiblingRect(px, py, siblingRects, balloonId, 0.008)) {
-        safeT = Math.max(0, 0.35 + (0.65 * (s - 1)) / steps - 0.05);
-        break;
+    const dirX = localTip.x / tipLen;
+    const dirY = localTip.y / tipLen;
+    const boundary = ellipseBoundaryPoint(rx, ry, dirX, dirY);
+    const boundaryDist = Math.hypot(boundary.x, boundary.y);
+
+    // Guard against tail piercing any sibling balloon's text/body
+    if (siblingRects.length > 1) {
+      let safeT = 1;
+      const steps = 8;
+      for (let s = 1; s <= steps; s += 1) {
+        const t = 0.35 + (0.65 * s) / steps;
+        const px = balloonCenter.x + localTip.x * t;
+        const py = balloonCenter.y + localTip.y * t;
+        if (pointHitsSiblingRect(px, py, siblingRects, balloonId, 0.008)) {
+          safeT = Math.max(0, 0.35 + (0.65 * (s - 1)) / steps - 0.05);
+          break;
+        }
+      }
+      if (safeT < 1) {
+        localTip = { x: localTip.x * safeT, y: localTip.y * safeT };
+        tipLen = Math.hypot(localTip.x, localTip.y);
       }
     }
-    if (safeT < 1) {
-      localTip = { x: localTip.x * safeT, y: localTip.y * safeT };
-      tipLen = Math.hypot(localTip.x, localTip.y);
+
+    // Reject only genuinely hidden tails; preserve short, legible tails when balloon sits close to speaker
+    if (tipLen < boundaryDist + 0.0095) {
+      return null;
+    }
+
+    const cappedWidth = Math.min(
+      0.026,
+      params.tailWidth,
+      Math.min(balloonSize.x, balloonSize.y) * 0.22,
+    );
+    return {
+      tip: [localTip.x, localTip.y],
+      width: Math.max(0.008, cappedWidth),
+    };
+  };
+
+  if (targetPawn) {
+    const pawnW = Math.max(1e-4, targetPawn.bbox[2] - targetPawn.bbox[0]);
+    const pawnH = Math.max(1e-4, targetPawn.bbox[3] - targetPawn.bbox[1]);
+    // SAM3 実測顔 BBox が話者ポーン内にある場合はその顎・口元を狙う
+    const matchedFace = faceZones.find((z) => {
+      const fcx = z.x + z.width * 0.5;
+      const fcy = z.y + z.height * 0.5;
+      if (
+        pGenBounds &&
+        (fcx < pGenBounds[0] ||
+          fcx > pGenBounds[2] ||
+          fcy < pGenBounds[1] ||
+          fcy > pGenBounds[3])
+      ) {
+        return false;
+      }
+      if (z.label === `face:${targetPawn.castId}`) return true;
+      return (
+        fcx >= targetPawn.bbox[0] - 0.02 &&
+        fcx <= targetPawn.bbox[2] + 0.02 &&
+        fcy >= targetPawn.bbox[1] - 0.02 &&
+        fcy <= targetPawn.bbox[1] + pawnH * 0.55
+      );
+    });
+    const mouthX = matchedFace
+      ? matchedFace.x + matchedFace.width * 0.5
+      : (targetPawn.bbox[0] + targetPawn.bbox[2]) * 0.5;
+    const mouthY = matchedFace
+      ? matchedFace.y + matchedFace.height * 0.85
+      : targetPawn.bbox[1] + pawnH * 0.28;
+    const dx = mouthX - balloonCenter.x;
+    const dy = mouthY - balloonCenter.y;
+    const dist = Math.hypot(dx, dy);
+
+    const otherPawns =
+      panel && panel.subjects.length > 1
+        ? panel.subjects.filter(
+            (subj) =>
+              subj.id !== targetPawn.id && subj.castId !== targetPawn.castId,
+          )
+        : [];
+    const rayOccludedByNonSpeaker = (vecX: number, vecY: number): boolean => {
+      for (const other of otherPawns) {
+        const ow = Math.max(1e-4, other.bbox[2] - other.bbox[0]);
+        const oh = Math.max(1e-4, other.bbox[3] - other.bbox[1]);
+        // 非話者の顔・上胸コアのみを遮蔽判定とし、離れた胴体・背景端の誤判定を抑える
+        const ox0 = other.bbox[0] + ow * 0.22;
+        const ox1 = other.bbox[2] - ow * 0.22;
+        const oy0 = other.bbox[1];
+        const oy1 = other.bbox[1] + oh * 0.38;
+        for (let s = 1; s <= 8; s += 1) {
+          const t = s / 9;
+          const sx = balloonCenter.x + vecX * t;
+          const sy = balloonCenter.y + vecY * t;
+          if (sx >= ox0 && sx <= ox1 && sy >= oy0 && sy <= oy1) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    if (dist > 1e-4) {
+      const baseDirX = dx / dist;
+      const baseDirY = dy / dist;
+      const faceRadius = Math.min(pawnW * 0.22, pawnH * 0.11) + 0.01;
+      const candidateAngles = [0, 0.384, -0.384];
+      for (const rad of candidateAngles) {
+        const c = Math.cos(rad);
+        const s = Math.sin(rad);
+        const dirX = baseDirX * c - baseDirY * s;
+        const dirY = baseDirX * s + baseDirY * c;
+        if (rayOccludedByNonSpeaker(dirX * dist, dirY * dist)) {
+          continue;
+        }
+        const boundary = ellipseBoundaryPoint(rx, ry, dirX, dirY);
+        const boundaryDist = Math.hypot(boundary.x, boundary.y);
+        const minReach = boundaryDist + 0.013;
+        const maxReach = Math.min(
+          boundaryDist + 0.075,
+          Math.max(balloonSize.x, balloonSize.y) * 0.82,
+        );
+        const safeDistBeforeFace = Math.max(
+          boundaryDist + 0.013,
+          dist - faceRadius,
+        );
+        const reach = Math.min(
+          maxReach,
+          safeDistBeforeFace,
+          Math.max(minReach, dist * 0.56),
+        );
+        const candidate = finalizeCandidateTip({
+          x: dirX * reach,
+          y: dirY * reach,
+        });
+        if (candidate) return candidate;
+      }
+      return null;
     }
   }
 
-  // Reject degenerate stubby tails that don't clearly extend past the balloon body
-  if (tipLen < boundaryDist + 0.016) {
-    return null;
-  }
-
-  const cappedWidth = Math.min(
-    0.026,
-    params.tailWidth,
-    Math.min(balloonSize.x, balloonSize.y) * 0.22,
+  return finalizeCandidateTip(
+    initialBalloonTailTip(balloonCenter, balloonSize, orderIndex),
   );
-  return {
-    tip: [localTip.x, localTip.y],
-    width: Math.max(0.008, cappedWidth),
-  };
 }
 
 /**
@@ -959,7 +1138,11 @@ export class CommandEngine {
           ]);
         }
         const existingPages = this.store.listPages(project.id);
-        const pageNumber = command.pageNumber ?? existingPages.length + 1;
+        const rawPageNumber = command.pageNumber ?? existingPages.length + 1;
+        const pageNumber = Math.max(
+          1,
+          Math.min(existingPages.length + 1, rawPageNumber),
+        );
 
         let initialSpec: SpecPageV04;
         if (command.spec) {
@@ -1019,6 +1202,11 @@ export class CommandEngine {
           );
         }
 
+        // 中盤挿入時は既存ページの page_number を +1 シフトして 1..N 連番を保つ。
+        if (pageNumber <= existingPages.length) {
+          this.store.shiftPageNumbersFrom(project.id, pageNumber, 1, now);
+        }
+
         // 先に pages 行を作成し、直後に外部キー整合を保って PanelSlot を採番・紐づける。
         const initialPage: PageRecord = {
           id: pageId,
@@ -1044,6 +1232,7 @@ export class CommandEngine {
           .run(serializeSpecV04(syncedSpec), pageId);
 
         const finalPage: PageRecord = { ...initialPage, spec: syncedSpec };
+        const updatedPages = this.store.listPages(project.id);
         const logEntry = this.recordNonPageLog({
           actor,
           projectId: project.id,
@@ -1062,7 +1251,120 @@ export class CommandEngine {
           commandType: command.type,
           projectId: project.id,
           page: finalPage,
+          pages: updatedPages,
           diagnostics: preflight.diagnostics,
+          logEntry,
+        };
+      }
+
+      case "reorder-pages": {
+        const project = this.ensureProject(command.projectId);
+        const existingPages = this.store.listPages(project.id);
+        const existingIdSet = new Set(existingPages.map((p) => p.id));
+        const seen = new Set<string>();
+        for (const pid of command.orderedPageIds) {
+          if (seen.has(pid) || !existingIdSet.has(pid)) {
+            throw new CommandValidationError(
+              `Invalid page reorder payload: "${pid}" is duplicated or does not belong to project "${project.id}"`,
+              [
+                {
+                  code: "invalid-page-order",
+                  path: "command.orderedPageIds",
+                  message: `Page "${pid}" is duplicated or not found in project "${project.id}"`,
+                },
+              ],
+            );
+          }
+          seen.add(pid);
+        }
+        if (seen.size !== existingPages.length) {
+          throw new CommandValidationError(
+            `orderedPageIds must list all ${existingPages.length} pages in project "${project.id}" (got ${seen.size})`,
+            [
+              {
+                code: "invalid-page-order",
+                path: "command.orderedPageIds",
+                message: `Expected ${existingPages.length} unique page IDs, got ${seen.size}`,
+              },
+            ],
+          );
+        }
+
+        const beforeOrder = existingPages
+          .map((p) => `${p.pageNumber}:${p.id}`)
+          .join("\n");
+        this.store.reorderProjectPages(project.id, command.orderedPageIds, now);
+        const updatedPages = this.store.listPages(project.id);
+        const afterOrder = updatedPages
+          .map((p) => `${p.pageNumber}:${p.id}`)
+          .join("\n");
+
+        const logEntry = this.recordNonPageLog({
+          actor,
+          projectId: project.id,
+          pageId: null,
+          resultingVersion: null,
+          command,
+          diffPatch: createUnifiedDiff(
+            `projects/${project.id}/page_order.txt`,
+            beforeOrder,
+            afterOrder,
+          ),
+          now,
+        });
+
+        return {
+          commandType: command.type,
+          projectId: project.id,
+          pages: updatedPages,
+          diagnostics: [],
+          logEntry,
+        };
+      }
+
+      case "delete-page": {
+        const project = this.ensureProject(command.projectId);
+        const existingPages = this.store.listPages(project.id);
+        const target = existingPages.find((p) => p.id === command.pageId);
+        if (!target) {
+          throw new NotFoundError(
+            `Page "${command.pageId}" was not found in project "${project.id}"`,
+          );
+        }
+        const beforeOrder = existingPages
+          .map((p) => `${p.pageNumber}:${p.id}`)
+          .join("\n");
+        this.store.deletePageRow(project.id, command.pageId);
+        const remainingIds = existingPages
+          .filter((p) => p.id !== command.pageId)
+          .map((p) => p.id);
+        if (remainingIds.length > 0) {
+          this.store.reorderProjectPages(project.id, remainingIds, now);
+        }
+        const updatedPages = this.store.listPages(project.id);
+        const afterOrder = updatedPages
+          .map((p) => `${p.pageNumber}:${p.id}`)
+          .join("\n");
+
+        const logEntry = this.recordNonPageLog({
+          actor,
+          projectId: project.id,
+          pageId: null,
+          resultingVersion: null,
+          command,
+          diffPatch: createUnifiedDiff(
+            `projects/${project.id}/page_order.txt`,
+            beforeOrder,
+            afterOrder,
+          ),
+          now,
+        });
+
+        return {
+          commandType: command.type,
+          projectId: project.id,
+          pages: updatedPages,
+          diagnostics: [],
           logEntry,
         };
       }
@@ -1320,6 +1622,65 @@ export class CommandEngine {
         };
       }
 
+      case "slant-shared-boundary": {
+        const currentPage = this.ensurePageForMutation(
+          command.projectId,
+          command.pageId,
+          command.expectedVersion,
+        );
+        const baseEditable = toEditableNameLayout(
+          specV04ToPageLayout(currentPage.spec),
+        );
+        const boundaries = detectSharedBoundaries(baseEditable);
+        const boundary = boundaries.find((b) => b.id === command.boundaryId);
+        if (!boundary) {
+          throw new NotFoundError(
+            `Shared boundary "${command.boundaryId}" was not found (available: ${boundaries.map((b) => b.id).join(", ") || "none"})`,
+          );
+        }
+        const angleRad = (command.angleDeg * Math.PI) / 180;
+        const slantedLayout = slantSharedBoundary(
+          baseEditable,
+          boundary,
+          angleRad,
+        );
+        const check = validateEditedNameLayout(slantedLayout, baseEditable);
+        if (!check.ok) {
+          throw new CommandValidationError(
+            `Shared boundary slant violated layout geometry: ${check.errors.map((e) => e.message).join("; ")}`,
+            check.errors.map((e) => ({
+              code: e.code,
+              message: e.message,
+              ...(e.panelId ? { panelId: e.panelId } : {}),
+            })),
+          );
+        }
+
+        const shapeById = new Map(
+          slantedLayout.panels.map((p) => [p.id, p.shape]),
+        );
+        const nextPanels = currentPage.spec.panels.map((panel) => ({
+          ...panel,
+          shape: shapeById.get(panel.id) ?? panel.shape,
+        }));
+
+        const { updatedPage, diagnostics, logEntry } =
+          this.validateAndPersistPageMutation({
+            actor,
+            command,
+            currentPage,
+            candidateSpec: { ...currentPage.spec, panels: nextPanels },
+            now,
+          });
+        return {
+          commandType: command.type,
+          projectId: command.projectId,
+          page: updatedPage,
+          diagnostics,
+          logEntry,
+        };
+      }
+
       case "upsert-stage-pawn": {
         const currentPage = this.ensurePageForMutation(
           command.projectId,
@@ -1457,6 +1818,72 @@ export class CommandEngine {
         };
       }
 
+      case "update-feedback-pin": {
+        const currentPage = this.ensurePageForMutation(
+          command.projectId,
+          command.pageId,
+          command.expectedVersion,
+        );
+        const panel = currentPage.spec.panels.find(
+          (p) => p.id === command.panelId,
+        );
+        if (!panel) {
+          throw new NotFoundError(`Panel "${command.panelId}" was not found`);
+        }
+        const existingPin = panel.feedbackPins.find(
+          (pin) => pin.id === command.pinId,
+        );
+        if (!existingPin) {
+          throw new NotFoundError(
+            `Feedback pin "${command.pinId}" was not found on panel "${command.panelId}"`,
+          );
+        }
+        const nextPin = { ...existingPin };
+        if (command.instruction !== undefined) {
+          nextPin.instruction = command.instruction;
+        }
+        if (command.targetNoun === null) {
+          delete nextPin.targetNoun;
+        } else if (command.targetNoun !== undefined) {
+          nextPin.targetNoun = command.targetNoun;
+        }
+        if (command.position !== undefined) {
+          nextPin.position = command.position;
+        }
+        if (command.region === null) {
+          delete nextPin.region;
+        } else if (command.region !== undefined) {
+          nextPin.region = command.region;
+        }
+        if (command.resolved !== undefined) {
+          nextPin.resolved = command.resolved;
+        }
+        const nextPins = panel.feedbackPins.map((pin) =>
+          pin.id === command.pinId ? nextPin : pin,
+        );
+        const nextSpec: SpecPageV04 = {
+          ...currentPage.spec,
+          panels: currentPage.spec.panels.map((p) =>
+            p.id === panel.id ? { ...p, feedbackPins: nextPins } : p,
+          ),
+        };
+        const { updatedPage, diagnostics, logEntry } =
+          this.validateAndPersistPageMutation({
+            actor,
+            command,
+            currentPage,
+            candidateSpec: nextSpec,
+            now,
+          });
+        return {
+          commandType: command.type,
+          projectId: command.projectId,
+          page: updatedPage,
+          diagnostics,
+          logEntry,
+        };
+      }
+
       case "resolve-feedback-pin": {
         const currentPage = this.ensurePageForMutation(
           command.projectId,
@@ -1469,10 +1896,58 @@ export class CommandEngine {
         if (!panel) {
           throw new NotFoundError(`Panel "${command.panelId}" was not found`);
         }
+        if (!panel.feedbackPins.some((pin) => pin.id === command.pinId)) {
+          throw new NotFoundError(
+            `Feedback pin "${command.pinId}" was not found on panel "${command.panelId}"`,
+          );
+        }
         const nextPins = panel.feedbackPins.map((pin) =>
           pin.id === command.pinId
             ? { ...pin, resolved: command.resolved }
             : pin,
+        );
+        const nextSpec: SpecPageV04 = {
+          ...currentPage.spec,
+          panels: currentPage.spec.panels.map((p) =>
+            p.id === panel.id ? { ...p, feedbackPins: nextPins } : p,
+          ),
+        };
+        const { updatedPage, diagnostics, logEntry } =
+          this.validateAndPersistPageMutation({
+            actor,
+            command,
+            currentPage,
+            candidateSpec: nextSpec,
+            now,
+          });
+        return {
+          commandType: command.type,
+          projectId: command.projectId,
+          page: updatedPage,
+          diagnostics,
+          logEntry,
+        };
+      }
+
+      case "remove-feedback-pin": {
+        const currentPage = this.ensurePageForMutation(
+          command.projectId,
+          command.pageId,
+          command.expectedVersion,
+        );
+        const panel = currentPage.spec.panels.find(
+          (p) => p.id === command.panelId,
+        );
+        if (!panel) {
+          throw new NotFoundError(`Panel "${command.panelId}" was not found`);
+        }
+        if (!panel.feedbackPins.some((pin) => pin.id === command.pinId)) {
+          throw new NotFoundError(
+            `Feedback pin "${command.pinId}" was not found on panel "${command.panelId}"`,
+          );
+        }
+        const nextPins = panel.feedbackPins.filter(
+          (pin) => pin.id !== command.pinId,
         );
         const nextSpec: SpecPageV04 = {
           ...currentPage.spec,
@@ -1561,6 +2036,11 @@ export class CommandEngine {
           } else if (command.crop !== undefined) {
             updated.crop = command.crop;
           }
+          if (command.activePropIds === null) {
+            delete updated.activePropIds;
+          } else if (command.activePropIds !== undefined) {
+            updated.activePropIds = command.activePropIds;
+          }
           return updated;
         });
         const { updatedPage, diagnostics, logEntry } =
@@ -1586,54 +2066,371 @@ export class CommandEngine {
           command.pageId,
           command.expectedVersion,
         );
+        const project = this.store.getProject(command.projectId);
+        const castById = new Map((project?.casts ?? []).map((c) => [c.id, c]));
         const layout = specV04ToPageLayout(currentPage.spec);
-        const solverItems: DialogueAutoLayoutItem[] = command.items.map(
-          (item, index) => ({
-            placementId: item.id,
-            lineId: item.id,
-            text: item.text,
-            semanticKind: item.semanticKind,
-            ...(item.balloonStyle ? { balloonStyle: item.balloonStyle } : {}),
-            speakerLabel: item.speakerLabel || item.speakerCastId || "",
-            orderIndex: index + 1,
-            preferredPanelId: item.preferredPanelId ?? item.panelId ?? null,
-            ...(item.preferredCenter
-              ? {
-                  preferredCenter: {
-                    x: item.preferredCenter[0],
-                    y: item.preferredCenter[1],
-                  },
-                }
-              : {}),
-            sizeVariants: buildBalloonSizeVariants(item.text, {
-              writingMode: item.writingMode,
-              fontSize: item.fontSize,
-              shape: item.shape,
-            }),
-          }),
-        );
-
-        const sfxAvoidZones = currentPage.spec.sfx.map((sfx) => ({
-          x: sfx.center[0] - sfx.size[0] * 0.5 - 0.008,
-          y: sfx.center[1] - sfx.size[1] * 0.5 - 0.008,
-          width: sfx.size[0] + 0.016,
-          height: sfx.size[1] + 0.016,
-          label: `SFX:${sfx.id}`,
-        }));
-
-        const solved = runDialogueAutoLayout({
-          layout,
-          existingObjects: [],
-          items: solverItems,
-          seed: command.seed,
-          avoidZones: [...command.avoidZones, ...sfxAvoidZones],
-        });
-
-        const objectById = new Map(solved.objects.map((obj) => [obj.id, obj]));
-        const itemById = new Map(command.items.map((item) => [item.id, item]));
         const panelById = new Map(
           currentPage.spec.panels.map((panel) => [panel.id, panel]),
         );
+
+        // 0. 話者ごとの固定ボイスプロファイル（AI / 無線 / モノローグ等）を既定適用
+        const resolvedItems = command.items.map((item) => {
+          const voice = item.speakerCastId
+            ? castById.get(item.speakerCastId)?.voiceProfile
+            : undefined;
+          const resolvedBalloonStyle =
+            item.balloonStyle === "telecom" && voice?.telecomStyle
+              ? voice.telecomStyle
+              : (item.balloonStyle ?? voice?.balloonStyle);
+          const resolvedShape = item.shape;
+          const resolvedWritingMode: "vertical-rl" | "horizontal-tb" =
+            item.writingMode ?? voice?.writingMode ?? "vertical-rl";
+          const baseFontSize = item.fontSize ?? DEFAULT_AUTO_BALLOON_FONT_SIZE;
+          return {
+            raw: item,
+            balloonStyle: resolvedBalloonStyle,
+            shape: resolvedShape,
+            writingMode: resolvedWritingMode,
+            baseFontSize,
+            preferredPanelId: item.preferredPanelId ?? item.panelId ?? null,
+          };
+        });
+
+        // 1. 永続化済みの SAM3 顔回避ゾーンを自動結合（コアはハード回避、外周はソフト回避）
+        const rawFaceZones: DialogueAvoidZone[] = [];
+        for (const z of command.avoidZones) {
+          if (z.width > 0 && z.height > 0) {
+            rawFaceZones.push({ ...z });
+          }
+        }
+        for (const panel of currentPage.spec.panels) {
+          if (!panel.slotId) continue;
+          const stored = this.store.getSetting<DialogueAvoidZone[]>(
+            `panelFaceAvoidZones:${panel.slotId}`,
+          );
+          if (Array.isArray(stored)) {
+            for (const zone of stored) {
+              if (zone && zone.width > 0 && zone.height > 0) {
+                rawFaceZones.push({
+                  x: zone.x,
+                  y: zone.y,
+                  width: zone.width,
+                  height: zone.height,
+                  label: zone.label ?? `face:${panel.id}`,
+                });
+              }
+            }
+          }
+        }
+
+        const faceCoreZones: DialogueAvoidZone[] = [];
+        const faceOuterZones: DialogueAvoidZone[] = [];
+        for (const zone of rawFaceZones) {
+          const coreW = zone.width * 0.72;
+          const coreH = zone.height * 0.72;
+          faceCoreZones.push({
+            x: zone.x + (zone.width - coreW) * 0.5,
+            y: zone.y + (zone.height - coreH) * 0.5,
+            width: coreW,
+            height: coreH,
+            label: zone.label ?? "face:core",
+            weight: 2.4,
+            hard: true,
+          });
+          faceOuterZones.push({
+            x: Math.max(0, zone.x - 0.006),
+            y: Math.max(0, zone.y - 0.006),
+            width: zone.width + 0.012,
+            height: zone.height + 0.012,
+            label: zone.label ?? "face:outer",
+            weight: 1.5,
+          });
+        }
+
+        // 2. SAM3 顔ゾーンが無いポーン（メカ頭部・ホログラム・未生成コマ等）にも頭部コア(ハード)＋外周(ソフト)を付与
+        const pawnHeadAvoidZones: DialogueAvoidZone[] = [];
+        for (const panel of currentPage.spec.panels) {
+          for (const subj of panel.subjects) {
+            const pw = subj.bbox[2] - subj.bbox[0];
+            const ph = subj.bbox[3] - subj.bbox[1];
+            if (pw <= 0.02 || ph <= 0.02) continue;
+            const hx = subj.bbox[0] + pw * 0.16;
+            const hy = subj.bbox[1];
+            const hw = pw * 0.68;
+            const hh = ph * 0.36;
+            const alreadyCovered = rawFaceZones.some(
+              (z) =>
+                z.x <= hx + hw * 0.5 &&
+                z.x + z.width >= hx + hw * 0.5 &&
+                z.y <= hy + hh * 0.5 &&
+                z.y + z.height >= hy + hh * 0.5,
+            );
+            if (!alreadyCovered) {
+              const coreZone: DialogueAvoidZone = {
+                x: subj.bbox[0] + pw * 0.24,
+                y: subj.bbox[1] + ph * 0.08,
+                width: pw * 0.52,
+                height: ph * 0.22,
+                label: `head:${subj.castId}:core`,
+                weight: 2.0,
+                hard: true,
+              };
+              faceCoreZones.push(coreZone);
+              pawnHeadAvoidZones.push(coreZone, {
+                x: hx,
+                y: hy,
+                width: hw,
+                height: hh,
+                label: `head:${subj.castId}`,
+                weight: 1.3,
+              });
+            }
+          }
+        }
+
+        // 3. SFX 矩形はハード回避帯として扱い、吹き出しの踏み潰しを防ぐ
+        const sfxAvoidZones: DialogueAvoidZone[] = currentPage.spec.sfx.map(
+          (sfx) => ({
+            x: sfx.center[0] - sfx.size[0] * 0.5 - 0.006,
+            y: sfx.center[1] - sfx.size[1] * 0.5 - 0.006,
+            width: sfx.size[0] + 0.012,
+            height: sfx.size[1] + 0.012,
+            label: `SFX:${sfx.id}`,
+            weight: 2.6,
+            hard: true,
+          }),
+        );
+
+        // 4. 隣接コマへ深く突き出す意図的ブチ抜き帯をソフト回避ゾーンへ登録
+        const neighborProtrusionAvoidZones: DialogueAvoidZone[] = [];
+        for (const panel of currentPage.spec.panels) {
+          if (!panel.protrusion) continue;
+          const [gx0, gy0, gx1, gy1] = panelGenerationBounds(panel);
+          for (const other of currentPage.spec.panels) {
+            if (other.id === panel.id) continue;
+            const [ox0, oy0, ox1, oy1] = panelBounds(other.shape);
+            const ix0 = Math.max(gx0, ox0);
+            const iy0 = Math.max(gy0, oy0);
+            const ix1 = Math.min(gx1, ox1);
+            const iy1 = Math.min(gy1, oy1);
+            if (ix1 - ix0 >= 0.045 && iy1 - iy0 >= 0.045) {
+              neighborProtrusionAvoidZones.push({
+                x: ix0,
+                y: iy0,
+                width: ix1 - ix0,
+                height: iy1 - iy0,
+                label: `protrusion:${panel.id}`,
+                weight: 1.8,
+              });
+            }
+          }
+        }
+
+        const allAvoidZones: DialogueAvoidZone[] = [
+          ...faceCoreZones,
+          ...faceOuterZones,
+          ...pawnHeadAvoidZones,
+          ...sfxAvoidZones,
+          ...neighborProtrusionAvoidZones,
+        ];
+
+        const buildSolverItemsForFontSizes = (
+          fontSizeByItemId: Map<string, number>,
+        ): DialogueAutoLayoutItem[] =>
+          resolvedItems.map((entry, index) => {
+            const { raw: item, preferredPanelId } = entry;
+            const prefPanel = preferredPanelId
+              ? panelById.get(preferredPanelId)
+              : undefined;
+            const speakerPawn =
+              prefPanel && item.speakerCastId
+                ? prefPanel.subjects.find(
+                    (s) => s.castId === item.speakerCastId,
+                  )
+                : undefined;
+            const speakerAnchor = speakerPawn
+              ? {
+                  x: (speakerPawn.bbox[0] + speakerPawn.bbox[2]) * 0.5,
+                  y:
+                    speakerPawn.bbox[1] +
+                    (speakerPawn.bbox[3] - speakerPawn.bbox[1]) * 0.25,
+                }
+              : null;
+            const effectiveFontSize =
+              fontSizeByItemId.get(item.id) ?? entry.baseFontSize;
+            const sizingShape =
+              entry.shape ??
+              resolveBalloonShapeForItem(
+                { kind: "balloon", shape: "ellipse" },
+                undefined,
+                entry.balloonStyle,
+              );
+            return {
+              placementId: item.id,
+              lineId: item.id,
+              text: item.text,
+              semanticKind: item.semanticKind,
+              ...(entry.balloonStyle
+                ? { balloonStyle: entry.balloonStyle }
+                : {}),
+              speakerLabel: item.speakerLabel || item.speakerCastId || "",
+              orderIndex: index + 1,
+              preferredPanelId,
+              ...(speakerAnchor ? { speakerAnchor } : {}),
+              ...(item.preferredCenter
+                ? {
+                    preferredCenter: {
+                      x: item.preferredCenter[0],
+                      y: item.preferredCenter[1],
+                    },
+                  }
+                : {}),
+              sizeVariants: buildBalloonSizeVariants(item.text, {
+                writingMode: entry.writingMode,
+                fontSize: effectiveFontSize,
+                shape: sizingShape,
+              }),
+            };
+          });
+
+        const FONT_STEP_LADDER = [0.022, 0.019, 0.0165, 0.0145] as const;
+        const maxPanelCoverageRatio = command.maxPanelCoverageRatio ?? 0.46;
+        let currentFontSizes = new Map<string, number>(
+          resolvedItems.map((e) => [e.raw.id, e.baseFontSize]),
+        );
+        const resolvedById = new Map(resolvedItems.map((e) => [e.raw.id, e]));
+
+        const solveWithFontSizes = (fontMap: Map<string, number>) =>
+          runDialogueAutoLayout({
+            layout,
+            existingObjects: [],
+            items: buildSolverItemsForFontSizes(fontMap),
+            seed: command.seed,
+            avoidZones: allAvoidZones,
+            maxPanelCoverageRatio,
+            candidateGrid: 11,
+            allowPageMarginOverhang: true,
+          });
+
+        const countDiscrepantPanels = (
+          result: ReturnType<typeof runDialogueAutoLayout>,
+          fontMap: Map<string, number>,
+        ): Set<string> => {
+          const crowdedPanels = new Set<string>();
+          for (const unplacedId of result.unplacedPlacementIds) {
+            const pid = resolvedById.get(unplacedId)?.preferredPanelId;
+            if (pid) crowdedPanels.add(pid);
+          }
+          const objMap = new Map(result.objects.map((o) => [o.id, o]));
+          const byPanel = new Map<
+            string,
+            Array<{ effectiveFs: number; fittedFs: number }>
+          >();
+          for (const assignment of result.assignments) {
+            const pid = assignment.panelId;
+            if (!pid) continue;
+            const obj = objMap.get(assignment.objectId);
+            const entry = resolvedById.get(assignment.placementId);
+            if (
+              !obj ||
+              !entry ||
+              (obj.kind !== "balloon" && obj.kind !== "box")
+            )
+              continue;
+            const shape = resolveBalloonShapeForItem(
+              obj,
+              entry.shape,
+              entry.balloonStyle,
+            );
+            const effectiveFs = fontMap.get(entry.raw.id) ?? entry.baseFontSize;
+            const fittedFs = estimateFittedBalloonFontSize(
+              entry.raw.text,
+              obj.size,
+              {
+                writingMode: entry.writingMode,
+                fontSize: effectiveFs,
+                shape,
+              },
+            );
+            const list = byPanel.get(pid) ?? [];
+            list.push({ effectiveFs, fittedFs });
+            byPanel.set(pid, list);
+          }
+          for (const [pid, list] of byPanel.entries()) {
+            if (list.length < 2) continue;
+            const maxEff = Math.max(...list.map((v) => v.effectiveFs));
+            const minFit = Math.min(...list.map((v) => v.fittedFs));
+            if (minFit < maxEff * 0.78) {
+              crowdedPanels.add(pid);
+            }
+          }
+          return crowdedPanels;
+        };
+
+        let solved = solveWithFontSizes(currentFontSizes);
+        let bestSolved = solved;
+        let bestFontSizes = new Map(currentFontSizes);
+        let bestCrowdedCount = countDiscrepantPanels(
+          solved,
+          currentFontSizes,
+        ).size;
+
+        // 過密コマで未配置や兄弟間フォント極小化が起きた場合、同一コマのフォントサイズを揃えて自動再試行
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const crowdedPanels = countDiscrepantPanels(solved, currentFontSizes);
+          if (crowdedPanels.size === 0) break;
+          let steppedAny = false;
+          const nextFontSizes = new Map(currentFontSizes);
+          for (const pid of crowdedPanels) {
+            const panelEntries = resolvedItems.filter(
+              (e) => e.preferredPanelId === pid,
+            );
+            if (panelEntries.length === 0) continue;
+            const currentMax = Math.max(
+              ...panelEntries.map(
+                (e) => nextFontSizes.get(e.raw.id) ?? e.baseFontSize,
+              ),
+            );
+            const nextTier = FONT_STEP_LADDER.find(
+              (tier) => tier < currentMax - 1e-4,
+            );
+            if (nextTier === undefined) continue;
+            for (const entry of panelEntries) {
+              const targetFs = Math.min(entry.baseFontSize, nextTier);
+              const prevFs =
+                nextFontSizes.get(entry.raw.id) ?? entry.baseFontSize;
+              if (targetFs < prevFs - 1e-4) {
+                nextFontSizes.set(entry.raw.id, targetFs);
+                steppedAny = true;
+              }
+            }
+          }
+          if (!steppedAny) break;
+          currentFontSizes = nextFontSizes;
+          solved = solveWithFontSizes(currentFontSizes);
+          const nextCrowdedCount = countDiscrepantPanels(
+            solved,
+            currentFontSizes,
+          ).size;
+          const isBetter =
+            solved.unplacedPlacementIds.length <
+              bestSolved.unplacedPlacementIds.length ||
+            (solved.unplacedPlacementIds.length ===
+              bestSolved.unplacedPlacementIds.length &&
+              (nextCrowdedCount < bestCrowdedCount ||
+                (nextCrowdedCount === bestCrowdedCount &&
+                  solved.warnings.length < bestSolved.warnings.length)));
+          if (isBetter) {
+            bestSolved = solved;
+            bestFontSizes = new Map(currentFontSizes);
+            bestCrowdedCount = nextCrowdedCount;
+          }
+        }
+
+        solved = bestSolved;
+        const finalFontSizes = bestFontSizes;
+        const objectById = new Map(solved.objects.map((obj) => [obj.id, obj]));
+        const itemById = new Map(command.items.map((item) => [item.id, item]));
 
         const siblingRects: SiblingBalloonRect[] = solved.objects
           .filter((obj) => obj.kind === "balloon" || obj.kind === "box")
@@ -1648,19 +2445,20 @@ export class CommandEngine {
         const balloons: SpecBalloonV04[] = [];
         solved.assignments.forEach((assignment, idx) => {
           const obj = objectById.get(assignment.objectId);
-          const item = itemById.get(assignment.placementId);
-          if (!obj || !item) return;
+          const entry = resolvedById.get(assignment.placementId);
+          if (!obj || !entry) return;
+          const item = entry.raw;
           if (obj.kind === "balloon" || obj.kind === "box") {
             const shape = resolveBalloonShapeForItem(
               obj,
-              item.shape,
-              item.balloonStyle,
+              entry.shape,
+              entry.balloonStyle,
             );
             const suppressTail = shouldSuppressBalloonTail({
               objKind: obj.kind,
               shape,
               semanticKind: item.semanticKind,
-              balloonStyle: item.balloonStyle,
+              balloonStyle: entry.balloonStyle,
             });
             const assignedPanel = assignment.panelId
               ? (panelById.get(assignment.panelId) ?? null)
@@ -1673,9 +2471,10 @@ export class CommandEngine {
                   balloonSize: obj.size,
                   orderIndex: idx + 1,
                   speakerCastId: item.speakerCastId,
-                  balloonStyle: item.balloonStyle,
+                  balloonStyle: entry.balloonStyle,
                   panel: assignedPanel,
                   siblingRects,
+                  faceZones: rawFaceZones,
                   tailWidth:
                     obj.kind === "balloon" && obj.tail
                       ? obj.tail.width
@@ -1695,11 +2494,12 @@ export class CommandEngine {
               rotation: obj.rotation,
               tail,
               speakerCastId: item.speakerCastId ?? null,
+              speakerLabel: item.speakerLabel?.trim() || null,
               dialogueLineId: item.id,
               text: item.text,
-              writingMode: item.writingMode,
+              writingMode: entry.writingMode,
               fontId: "default",
-              fontSize: item.fontSize ?? DEFAULT_AUTO_BALLOON_FONT_SIZE,
+              fontSize: finalFontSizes.get(item.id) ?? entry.baseFontSize,
               fill: obj.fill,
               strokeColor: obj.strokeColor,
               strokeWidth: obj.strokeWidth,
@@ -1726,7 +2526,10 @@ export class CommandEngine {
             const plainLength = item
               ? stripRubyAnnotations(item.text).trim().length
               : 0;
-            const fontSize = item?.fontSize ?? DEFAULT_AUTO_BALLOON_FONT_SIZE;
+            const fontSize =
+              finalFontSizes.get(unplacedId) ??
+              item?.fontSize ??
+              DEFAULT_AUTO_BALLOON_FONT_SIZE;
             return {
               code: "balloon-unplaced" as const,
               severity: "warning" as const,
@@ -1747,13 +2550,64 @@ export class CommandEngine {
             message: msg,
           })),
         ];
+        // 配置結果が SFX 矩形や顔コア回避ゾーンと重なっている場合は明示的な診断警告を返す
+        const proximityWarnings: SpecPreflightDiagnostic[] = [];
+        for (const balloon of balloons) {
+          const bx0 = balloon.center[0] - balloon.size[0] * 0.5;
+          const by0 = balloon.center[1] - balloon.size[1] * 0.5;
+          const bx1 = balloon.center[0] + balloon.size[0] * 0.5;
+          const by1 = balloon.center[1] + balloon.size[1] * 0.5;
+          for (const sfx of currentPage.spec.sfx) {
+            const sx0 = sfx.center[0] - sfx.size[0] * 0.5;
+            const sy0 = sfx.center[1] - sfx.size[1] * 0.5;
+            const sx1 = sfx.center[0] + sfx.size[0] * 0.5;
+            const sy1 = sfx.center[1] + sfx.size[1] * 0.5;
+            const ovW = Math.max(0, Math.min(bx1, sx1) - Math.max(bx0, sx0));
+            const ovH = Math.max(0, Math.min(by1, sy1) - Math.max(by0, sy0));
+            if (ovW * ovH > 0.0002) {
+              proximityWarnings.push({
+                code: "balloon-sfx-overlap",
+                severity: "warning",
+                panelId: balloon.panelId ?? "",
+                balloonId: balloon.id,
+                message: `Balloon "${balloon.id}" overlaps SFX "${sfx.id}" (${sfx.text})`,
+                hint: "Move the SFX to an open corner via upsert-sfx or slightly shrink sibling balloons.",
+              });
+            }
+          }
+          for (const face of faceCoreZones) {
+            const ovW = Math.max(
+              0,
+              Math.min(bx1, face.x + face.width) - Math.max(bx0, face.x),
+            );
+            const ovH = Math.max(
+              0,
+              Math.min(by1, face.y + face.height) - Math.max(by0, face.y),
+            );
+            if (ovW * ovH > 0.0002) {
+              proximityWarnings.push({
+                code: "balloon-face-overlap",
+                severity: "warning",
+                panelId: balloon.panelId ?? "",
+                balloonId: balloon.id,
+                message: `Balloon "${balloon.id}" overlaps face/head core "${face.label ?? "face"}"`,
+                hint: "Move the balloon to panel negative space, split long text, or give this panel a taller/asymmetric preset.",
+              });
+              break;
+            }
+          }
+        }
         return {
           commandType: command.type,
           projectId: command.projectId,
           page: updatedPage,
           unplacedBalloonIds: solved.unplacedPlacementIds,
           balloonWarnings: solved.warnings,
-          diagnostics: [...diagnostics, ...extraDiagnostics],
+          diagnostics: [
+            ...diagnostics,
+            ...extraDiagnostics,
+            ...proximityWarnings,
+          ],
           logEntry,
         };
       }
@@ -1904,12 +2758,184 @@ export class CommandEngine {
           command.pageId,
           command.expectedVersion,
         );
+        // パネル帰属 SFX は隣接コマへのガター越境や顔・胴体中央への被りを防ぐため安全クランプ＋退避する
+        let normalizedSfx = command.sfx;
+        const extraDiagnostics: SpecPreflightDiagnostic[] = [];
+        if (command.sfx.panelId) {
+          const ownerPanel = currentPage.spec.panels.find(
+            (p) => p.id === command.sfx.panelId,
+          );
+          if (ownerPanel) {
+            const [px0, py0, px1, py1] = panelBounds(ownerPanel.shape);
+            const panelH = Math.max(1e-4, py1 - py0);
+            const inset = Math.max(0.008, command.sfx.haloWidth);
+            const safeW = Math.max(0.04, px1 - px0 - inset * 2);
+            const safeH = Math.max(0.03, py1 - py0 - inset * 2);
+            const rot = command.sfx.rotation ?? 0;
+            const cos = Math.abs(Math.cos(rot));
+            const sin = Math.abs(Math.sin(rot));
+            let sw = command.sfx.size[0];
+            let sh = command.sfx.size[1];
+            const rotW = sw * cos + sh * sin;
+            const rotH = sw * sin + sh * cos;
+            const shrink = Math.min(
+              1,
+              rotW > safeW ? safeW / rotW : 1,
+              rotH > safeH ? safeH / rotH : 1,
+            );
+            sw = Number((sw * shrink).toFixed(4));
+            sh = Number((sh * shrink).toFixed(4));
+            const halfW = (sw * cos + sh * sin) * 0.5;
+            const halfH = (sw * sin + sh * cos) * 0.5;
+            const minCx = Math.min(px0 + inset + halfW, (px0 + px1) * 0.5);
+            const maxCx = Math.max(px1 - inset - halfW, (px0 + px1) * 0.5);
+            const minCy = Math.min(py0 + inset + halfH, (py0 + py1) * 0.5);
+            const maxCy = Math.max(py1 - inset - halfH, (py0 + py1) * 0.5);
+            let finalCx = Math.min(
+              maxCx,
+              Math.max(minCx, command.sfx.center[0]),
+            );
+            let finalCy = Math.min(
+              maxCy,
+              Math.max(minCy, command.sfx.center[1]),
+            );
+
+            // 未レンダリング SFX 配置時のみ、顔・頭部・全身胴体中央軸・既存 SFX との致命的被りを自動退避
+            if (
+              !command.sfx.renderedAssetPath &&
+              (maxCx > minCx + 0.005 || maxCy > minCy + 0.005)
+            ) {
+              const forbiddenRects: Array<
+                readonly [number, number, number, number]
+              > = [];
+              if (ownerPanel.slotId) {
+                const storedFaces = this.store.getSetting<DialogueAvoidZone[]>(
+                  `panelFaceAvoidZones:${ownerPanel.slotId}`,
+                );
+                if (Array.isArray(storedFaces)) {
+                  for (const fz of storedFaces) {
+                    if (fz && fz.width > 0 && fz.height > 0) {
+                      forbiddenRects.push([
+                        fz.x,
+                        fz.y,
+                        fz.x + fz.width,
+                        fz.y + fz.height,
+                      ]);
+                    }
+                  }
+                }
+              }
+              for (const subj of ownerPanel.subjects) {
+                const pw = subj.bbox[2] - subj.bbox[0];
+                const ph = subj.bbox[3] - subj.bbox[1];
+                if (pw <= 0.015 || ph <= 0.015) continue;
+                // 頭部・顔面領域
+                forbiddenRects.push([
+                  subj.bbox[0] + pw * 0.12,
+                  subj.bbox[1],
+                  subj.bbox[2] - pw * 0.12,
+                  subj.bbox[1] + ph * 0.36,
+                ]);
+                // 全身・中景ポーンの中央軸（胸〜股間）の被りによる意図しないシュール演出を防止
+                if (ph >= panelH * 0.52 && ownerPanel.shotScale !== "closeup") {
+                  const pcx = (subj.bbox[0] + subj.bbox[2]) * 0.5;
+                  forbiddenRects.push([
+                    pcx - pw * 0.18,
+                    subj.bbox[1] + ph * 0.42,
+                    pcx + pw * 0.18,
+                    subj.bbox[1] + ph * 0.72,
+                  ]);
+                }
+              }
+              for (const otherSfx of currentPage.spec.sfx) {
+                if (
+                  otherSfx.id === command.sfx.id ||
+                  otherSfx.panelId !== ownerPanel.id
+                ) {
+                  continue;
+                }
+                forbiddenRects.push([
+                  otherSfx.center[0] - otherSfx.size[0] * 0.5,
+                  otherSfx.center[1] - otherSfx.size[1] * 0.5,
+                  otherSfx.center[0] + otherSfx.size[0] * 0.5,
+                  otherSfx.center[1] + otherSfx.size[1] * 0.5,
+                ]);
+              }
+
+              const overlapAreaAt = (cx: number, cy: number): number => {
+                const ax0 = cx - halfW;
+                const ay0 = cy - halfH;
+                const ax1 = cx + halfW;
+                const ay1 = cy + halfH;
+                let area = 0;
+                for (const [fx0, fy0, fx1, fy1] of forbiddenRects) {
+                  const ow = Math.max(
+                    0,
+                    Math.min(ax1, fx1) - Math.max(ax0, fx0),
+                  );
+                  const oh = Math.max(
+                    0,
+                    Math.min(ay1, fy1) - Math.max(ay0, fy0),
+                  );
+                  area += ow * oh;
+                }
+                return area;
+              };
+
+              const initialOverlap = overlapAreaAt(finalCx, finalCy);
+              if (initialOverlap > 0.00015) {
+                const origCx = finalCx;
+                const origCy = finalCy;
+                let bestCx = origCx;
+                let bestCy = origCy;
+                let bestOverlap = initialOverlap;
+                let bestCost = initialOverlap * 100;
+                const steps = 6;
+                for (let ix = 0; ix <= steps; ix += 1) {
+                  const cx = minCx + ((maxCx - minCx) * ix) / steps;
+                  for (let iy = 0; iy <= steps; iy += 1) {
+                    const cy = minCy + ((maxCy - minCy) * iy) / steps;
+                    const ov = overlapAreaAt(cx, cy);
+                    const dist = Math.hypot(cx - origCx, cy - origCy);
+                    const cost = ov * 100 + dist * 0.15;
+                    if (cost < bestCost) {
+                      bestCost = cost;
+                      bestOverlap = ov;
+                      bestCx = cx;
+                      bestCy = cy;
+                    }
+                  }
+                }
+                if (
+                  bestOverlap <= initialOverlap * 0.6 &&
+                  Math.hypot(bestCx - origCx, bestCy - origCy) > 0.004
+                ) {
+                  finalCx = bestCx;
+                  finalCy = bestCy;
+                  extraDiagnostics.push({
+                    code: "sfx-subject-nudged",
+                    severity: "warning",
+                    panelId: ownerPanel.id,
+                    message: `SFX "${command.sfx.id}" (${command.sfx.text}) was nudged from [${origCx.toFixed(3)}, ${origCy.toFixed(3)}] to [${finalCx.toFixed(3)}, ${finalCy.toFixed(3)}] to avoid covering a subject face/head or body centerline`,
+                    hint: "Inspect the rendered preview and adjust center or drop the SFX if the artwork already communicates the sound.",
+                  });
+                }
+              }
+            }
+
+            normalizedSfx = {
+              ...command.sfx,
+              size: [sw, sh],
+              center: [Number(finalCx.toFixed(4)), Number(finalCy.toFixed(4))],
+            };
+          }
+        }
         const nextSfx = [...currentPage.spec.sfx];
-        const idx = nextSfx.findIndex((item) => item.id === command.sfx.id);
+        const idx = nextSfx.findIndex((item) => item.id === normalizedSfx.id);
         if (idx >= 0) {
-          nextSfx[idx] = command.sfx;
+          nextSfx[idx] = normalizedSfx;
         } else {
-          nextSfx.push(command.sfx);
+          nextSfx.push(normalizedSfx);
         }
         const { updatedPage, diagnostics, logEntry } =
           this.validateAndPersistPageMutation({
@@ -1923,7 +2949,7 @@ export class CommandEngine {
           commandType: command.type,
           projectId: command.projectId,
           page: updatedPage,
-          diagnostics,
+          diagnostics: [...diagnostics, ...extraDiagnostics],
           logEntry,
         };
       }

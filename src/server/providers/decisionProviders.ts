@@ -198,9 +198,54 @@ export interface JevDecisionProviderOptions {
   apiKey?: string;
   baseUrl?: string;
   defaultModel?: DecisionModelId;
+  /** OpenRouter `/api/v1/decisions` モードを明示指定（省略時は `OPENROUTER_API_KEY` / URL から自動判定）。 */
+  useOpenRouter?: boolean;
   /** ADR-007: `jev-1.16.0` の画像入力（試験的 Danger-Zone）を送信するか。 */
   allowExperimentalVision?: boolean;
   fetchFn?: typeof fetch;
+}
+
+async function normalizeImageDimsForJev(
+  bytes: Uint8Array,
+  minSidePx = 512,
+  maxSidePx = 1280,
+  maxAspect = 2.2,
+): Promise<{ bytes: Uint8Array; dims: string }> {
+  try {
+    const meta = await new Bun.Image(bytes).metadata();
+    const w = meta.width ?? 0;
+    const h = meta.height ?? 0;
+    if (w > 4 && h > 4) {
+      let tw = w;
+      let th = h;
+      if (Math.max(tw, th) > maxSidePx) {
+        const s = maxSidePx / Math.max(tw, th);
+        tw = Math.round(tw * s);
+        th = Math.round(th * s);
+      }
+      if (tw > th && tw / Math.max(1, th) > maxAspect) {
+        th = Math.ceil(tw / maxAspect);
+      } else if (th > tw && th / Math.max(1, tw) > maxAspect) {
+        tw = Math.ceil(th / maxAspect);
+      }
+      if (Math.min(tw, th) < minSidePx) {
+        const s = minSidePx / Math.min(tw, th);
+        tw = Math.min(maxSidePx, Math.round(tw * s));
+        th = Math.min(maxSidePx, Math.round(th * s));
+      }
+      if (tw !== w || th !== h) {
+        const resized = await new Bun.Image(bytes)
+          .resize(tw, th, { fit: "fill" })
+          .png()
+          .bytes();
+        return { bytes: resized, dims: `${w}x${h}->${tw}x${th}` };
+      }
+      return { bytes, dims: `${w}x${h}` };
+    }
+  } catch {
+    // Keep raw bytes for synthetic mock buffers
+  }
+  return { bytes, dims: "raw" };
 }
 
 export class JevDecisionProvider implements DecisionProvider {
@@ -208,20 +253,29 @@ export class JevDecisionProvider implements DecisionProvider {
   readonly defaultModel: DecisionModelId;
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly useOpenRouter: boolean;
   private readonly allowExperimentalVision: boolean;
   private readonly fetchFn: typeof fetch;
 
   constructor(options: JevDecisionProviderOptions = {}) {
     this.defaultModel = options.defaultModel ?? "jev-1.16.0";
-    this.apiKey =
-      options.apiKey ??
-      process.env.JEV_API_KEY ??
-      process.env.TYPESAFE_API_KEY ??
-      "";
+    const explicitDirectKey =
+      process.env.JEV_API_KEY ?? process.env.TYPESAFE_API_KEY;
+    const openRouterKey = process.env.OPENROUTER_API_KEY;
+    this.apiKey = options.apiKey ?? explicitDirectKey ?? openRouterKey ?? "";
+
+    const rawBaseUrl = options.baseUrl ?? process.env.JEV_API_BASE_URL;
+    this.useOpenRouter = Boolean(
+      options.useOpenRouter ??
+      (rawBaseUrl
+        ? rawBaseUrl.includes("openrouter.ai")
+        : !explicitDirectKey && Boolean(openRouterKey)),
+    );
     this.baseUrl = (
-      options.baseUrl ??
-      process.env.JEV_API_BASE_URL ??
-      "https://api.typesafe.ai"
+      rawBaseUrl ??
+      (this.useOpenRouter
+        ? "https://openrouter.ai/api"
+        : "https://api.typesafe.ai")
     ).replace(/\/+$/, "");
     this.allowExperimentalVision = options.allowExperimentalVision ?? true;
     this.fetchFn = options.fetchFn ?? fetch;
@@ -230,43 +284,79 @@ export class JevDecisionProvider implements DecisionProvider {
   async evaluate(req: DecisionBatchRequest): Promise<DecisionBatchResponse> {
     if (!this.apiKey) {
       throw new Error(
-        "JEV_API_KEY (or TYPESAFE_API_KEY) is not configured for JevDecisionProvider",
+        "OPENROUTER_API_KEY, JEV_API_KEY, or TYPESAFE_API_KEY is not configured for JevDecisionProvider",
       );
     }
     const model = req.model ?? this.defaultModel;
-    const wireModel = model === "jev-1.16.0" ? "typesafe/jev-1.16.0" : model;
+    const started = performance.now();
 
-    const inputBlocks: Array<Record<string, unknown>> = [
-      { type: "text", text: req.textContext },
-    ];
-    if (this.allowExperimentalVision) {
-      for (const img of req.images ?? []) {
-        inputBlocks.push({
-          type: "image",
-          label: img.label,
-          mime_type: img.mimeType,
-          data: toBase64(img.bytes),
-        });
+    let payload: Record<string, unknown>;
+    const sentImageDims: string[] = [];
+    if (this.useOpenRouter) {
+      const wireModel = model === "jev-1.16.0" ? "typesafe/jev-1.16" : model;
+      const images = this.allowExperimentalVision ? (req.images ?? []) : [];
+      let state: string | Array<Record<string, unknown>>;
+      if (images.length > 0) {
+        const blocks: Array<Record<string, unknown>> = [
+          { type: "text", text: req.textContext },
+        ];
+        for (const img of images) {
+          const normalized = await normalizeImageDimsForJev(img.bytes);
+          sentImageDims.push(normalized.dims);
+          blocks.push({
+            type: "image_url",
+            image_url: {
+              url: `data:${img.mimeType};base64,${toBase64(normalized.bytes)}`,
+            },
+          });
+        }
+        state = blocks;
+      } else {
+        state = req.textContext;
       }
+      payload = {
+        model: wireModel,
+        state,
+        questions: serializeQuestions(req.questions),
+      };
+    } else {
+      const wireModel = model === "jev-1.16.0" ? "typesafe/jev-1.16.0" : model;
+      const inputBlocks: Array<Record<string, unknown>> = [
+        { type: "text", text: req.textContext },
+      ];
+      if (this.allowExperimentalVision) {
+        for (const img of req.images ?? []) {
+          inputBlocks.push({
+            type: "image",
+            label: img.label,
+            mime_type: img.mimeType,
+            data: toBase64(img.bytes),
+          });
+        }
+      }
+      payload = {
+        model: wireModel,
+        input: inputBlocks,
+        questions: serializeQuestions(req.questions),
+      };
     }
 
-    const started = performance.now();
     const res = await this.fetchFn(`${this.baseUrl}/v1/decisions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${this.apiKey}`,
       },
-      body: JSON.stringify({
-        model: wireModel,
-        input: inputBlocks,
-        questions: serializeQuestions(req.questions),
-      }),
+      body: JSON.stringify(payload),
     });
     const text = await res.text();
     if (!res.ok) {
+      const dimsNote =
+        sentImageDims.length > 0
+          ? ` [imageDims=${sentImageDims.join(",")}]`
+          : "";
       throw new Error(
-        `JEV Decisions API failed (${res.status}): ${text.slice(0, 500)}`,
+        `JEV Decisions API failed (${res.status})${dimsNote}: ${text.slice(0, 500)}`,
       );
     }
     const parsed = JSON.parse(text) as {

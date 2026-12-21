@@ -67,6 +67,58 @@ export const MANGA_FONT_FAMILY_PRIORITY = [
   ...DEFAULT_FONT_FAMILY_PRIORITY,
 ] as const;
 
+/** SFX 音響カテゴリ別のフォント優先候補（OS インストール済みフォントから非依存で最適ウェイト・書体を選定）。 */
+const SFX_FONT_ROLE_PRIORITIES: Readonly<Record<string, readonly string[]>> = {
+  "sfx:impact": [
+    "毛筆",
+    "筆",
+    "行書",
+    "創英角ポップ",
+    "dela gothic",
+    "rocknroll",
+    "noto serif jp black",
+    "noto sans jp black",
+    "noto serif jp extrabold",
+    "noto sans jp extrabold",
+    "noto sans jp",
+    "游ゴシック",
+  ],
+  "sfx:rumble": [
+    "noto serif jp black",
+    "noto serif jp extrabold",
+    "ヒラギノ明朝 pro w6",
+    "游明朝 demibold",
+    "noto sans jp black",
+    "noto serif jp",
+    "游明朝",
+  ],
+  "sfx:sharp": [
+    "noto serif jp extrabold",
+    "ヒラギノ明朝 pro w6",
+    "游明朝 demibold",
+    "biz ud明朝",
+    "noto serif jp bold",
+    "noto serif jp",
+    "游明朝",
+  ],
+  "sfx:electronic": [
+    "biz udゴシック",
+    "biz udpゴシック",
+    "noto sans jp medium",
+    "yu gothic ui semibold",
+    "noto sans jp",
+    "游ゴシック",
+  ],
+  "sfx:subtle": [
+    "游明朝 light",
+    "noto serif jp light",
+    "ヒラギノ明朝 pro w3",
+    "noto serif jp",
+    "游明朝",
+    "源暎アンチック",
+  ],
+};
+
 interface ScannedFile {
   path: string;
   source: "system" | "user";
@@ -383,12 +435,71 @@ export interface ResolvedFontProvider {
   resolvedFontId: string;
 }
 
+export function pickSfxFont<T extends FontSummary>(
+  fonts: readonly T[],
+  role: string,
+): T | null {
+  const priority = SFX_FONT_ROLE_PRIORITIES[role];
+  if (!priority) return pickMangaFont(fonts);
+  const preferLight = role === "sfx:subtle";
+  const preferHeavy = role === "sfx:impact" || role === "sfx:rumble";
+  for (const needle of priority) {
+    const matches = fonts.filter((font) =>
+      font.familyName.toLowerCase().includes(needle),
+    );
+    if (matches.length === 0) continue;
+    const exactFamily = matches.filter(
+      (font) => font.familyName.toLowerCase() === needle,
+    );
+    const candidates = exactFamily.length > 0 ? exactFamily : matches;
+    if (preferLight) {
+      return (
+        candidates.find((f) =>
+          f.subfamilyName.toLowerCase().includes("light"),
+        ) ??
+        candidates.find((f) => f.subfamilyName.toLowerCase() === "regular") ??
+        candidates[0]!
+      );
+    }
+    if (preferHeavy) {
+      return (
+        candidates.find((f) =>
+          f.subfamilyName.toLowerCase().includes("black"),
+        ) ??
+        candidates.find((f) =>
+          f.subfamilyName.toLowerCase().includes("heavy"),
+        ) ??
+        candidates.find((f) =>
+          f.subfamilyName.toLowerCase().includes("extrabold"),
+        ) ??
+        candidates.find((f) => f.subfamilyName.toLowerCase() === "bold") ??
+        candidates[0]!
+      );
+    }
+    return (
+      candidates.find((f) => f.subfamilyName.toLowerCase() === "bold") ??
+      candidates.find((f) =>
+        f.subfamilyName.toLowerCase().includes("semibold"),
+      ) ??
+      candidates.find((f) =>
+        f.subfamilyName.toLowerCase().includes("medium"),
+      ) ??
+      candidates.find((f) => f.subfamilyName.toLowerCase() === "regular") ??
+      candidates[0]!
+    );
+  }
+  return pickMangaFont(fonts);
+}
+
 export function resolveFontProvider(fontId: string): ResolvedFontProvider {
   const cache = loadFontCache();
-  const entry =
-    (fontId && fontId !== "default"
-      ? cache.fonts.find((font) => font.id === fontId)
-      : null) ?? pickMangaFont(cache.fonts);
+  let entry: FontCacheEntry | null = null;
+  if (fontId && fontId.startsWith("sfx:")) {
+    entry = pickSfxFont(cache.fonts, fontId);
+  } else if (fontId && fontId !== "default") {
+    entry = cache.fonts.find((font) => font.id === fontId) ?? null;
+  }
+  entry = entry ?? pickMangaFont(cache.fonts);
   if (!entry) {
     throw new FontNotFoundError(
       "利用可能なフォントが見つかりません。data/fonts にフォントを配置するか、システムの標準フォントを確認してください。",

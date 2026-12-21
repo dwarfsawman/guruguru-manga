@@ -1,7 +1,7 @@
 /**
  * ADR-003 Browser Entrypoint:
  * 唯一の副作用ランナー。純粋関数 `transitionRootHsm` が返した `effects` のみを実行し、
- * 通信結果や SSE イベントを再び `dispatch` で Root HSM Mediator へ還流する。
+ * 通信結果・SSE イベント・キーボードショートカットを `dispatch` で Root HSM Mediator へ還流する。
  */
 import type {
   CommandExecutionOutcome,
@@ -18,6 +18,13 @@ import {
   type RootHsmState,
 } from "./hsm/rootMachine";
 import { RootView } from "./views/rootView";
+
+function isTextEntryTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
 
 function mountApp(): void {
   const mountEl = document.getElementById("app");
@@ -40,9 +47,90 @@ function mountApp(): void {
   const rootView = new RootView(dispatch);
   mountEl.appendChild(rootView.el);
 
+  // `guruguru` 準拠のキーボードナビゲーション（IME 変換中・テキスト入力中は奪わない）
   window.addEventListener("keydown", (ev) => {
+    if (ev.isComposing) return;
+
     if (ev.key === "Escape") {
+      if (state.layoutPicker) {
+        dispatch({ type: "CLOSE_LAYOUT_PICKER" });
+        return;
+      }
+      if (state.pinDraft) {
+        dispatch({ type: "CANCEL_PIN_DRAFT" });
+        return;
+      }
+      if (state.pendingDeletePageId) {
+        dispatch({ type: "CANCEL_DELETE_PAGE" });
+        return;
+      }
+      if (state.newProjectPopoverOpen) {
+        dispatch({ type: "TOGGLE_NEW_PROJECT_POPOVER", open: false });
+        return;
+      }
+      if (state.readerSettingsOpen) {
+        dispatch({ type: "TOGGLE_READER_SETTINGS_PANEL" });
+        return;
+      }
+      if (state.workspaceView === "reader") {
+        dispatch({ type: "SET_WORKSPACE_VIEW", view: "stage" });
+        return;
+      }
       dispatch({ type: "POINTER_CANCEL" });
+      return;
+    }
+
+    if (isTextEntryTarget(ev.target)) return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (state.layoutPicker || state.pinDraft) return;
+
+    if (ev.key === "ArrowRight" || ev.key === "PageDown") {
+      ev.preventDefault();
+      dispatch({ type: "STEP_PAGE", delta: 1 });
+      return;
+    }
+    if (ev.key === "ArrowLeft" || ev.key === "PageUp") {
+      ev.preventDefault();
+      dispatch({ type: "STEP_PAGE", delta: -1 });
+      return;
+    }
+    if (
+      (ev.key === " " || ev.key === "Spacebar") &&
+      state.workspaceView === "reader"
+    ) {
+      ev.preventDefault();
+      dispatch({ type: "STEP_PAGE", delta: 1 });
+      return;
+    }
+    if (ev.key === "Home") {
+      ev.preventDefault();
+      dispatch({ type: "FIRST_PAGE" });
+      return;
+    }
+    if (ev.key === "End") {
+      ev.preventDefault();
+      dispatch({ type: "LAST_PAGE" });
+      return;
+    }
+    if (ev.key === "g" || ev.key === "G") {
+      ev.preventDefault();
+      dispatch({
+        type: "SET_WORKSPACE_VIEW",
+        view: state.workspaceView === "grid" ? "stage" : "grid",
+      });
+      return;
+    }
+    if (ev.key === "r" || ev.key === "R") {
+      ev.preventDefault();
+      dispatch({
+        type: "SET_WORKSPACE_VIEW",
+        view: state.workspaceView === "reader" ? "stage" : "reader",
+      });
+      return;
+    }
+    if ((ev.key === "c" || ev.key === "C") && state.workspaceView === "stage") {
+      ev.preventDefault();
+      dispatch({ type: "SELECT_TOOL", tool: "pin" });
     }
   });
 

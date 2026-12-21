@@ -192,26 +192,22 @@ impl BinaryMask {
         }
     }
 
-    /// Exact 2D Euclidean disk dilation in O(W * H) time using Felzenszwalb-Huttenlocher
-    /// squared Euclidean distance transform.
-    /// Guarantees:
-    /// - Zero panics for any width/height (including 0, 1, odd widths, and 0px edge contact).
-    /// - `radius_px == 0` returns an exact clone of `self`.
-    /// - `self ⊆ self.dilate(r)` for all `r`.
-    pub fn dilate(&self, radius_px: u32) -> Self {
-        if self.width == 0 || self.height == 0 || radius_px == 0 {
-            return self.clone();
-        }
-        if !self.data.iter().any(|&v| v != 0) {
-            return self.clone();
-        }
-
+    /// Computes the exact squared Euclidean pixel distance from every pixel to the nearest
+    /// foreground (`!= 0`) pixel using the O(W * H) 2-pass Felzenszwalb-Huttenlocher EDT.
+    /// Returns `f64::INFINITY` for every pixel when the mask has no foreground pixels.
+    pub fn distance_squared_map(&self) -> Vec<f64> {
         let w = self.width as usize;
         let h = self.height as usize;
-        const INF: f64 = 1e20;
+        let len = w.saturating_mul(h);
+        if len == 0 {
+            return Vec::new();
+        }
+        if !self.data.iter().any(|&v| v != 0) {
+            return vec![f64::INFINITY; len];
+        }
 
-        // Pass 1: 1D squared EDT along each column (y-axis)
-        let mut col_dist = vec![0.0f64; w * h];
+        const INF: f64 = 1e20;
+        let mut col_dist = vec![0.0f64; len];
         let mut f_col = vec![0.0f64; h];
         let mut d_col = vec![0.0f64; h];
         let mut v_buf = vec![0usize; w.max(h)];
@@ -227,22 +223,40 @@ impl BinaryMask {
             }
         }
 
-        // Pass 2: 1D squared EDT along each row (x-axis)
         let mut f_row = vec![0.0f64; w];
         let mut d_row = vec![0.0f64; w];
-        let radius_sq = (radius_px as f64) * (radius_px as f64) + 1e-9;
-        let mut out = vec![0u8; w * h];
+        let mut dist_sq = vec![0.0f64; len];
 
         for y in 0..h {
             let row_start = y * w;
             f_row.copy_from_slice(&col_dist[row_start..row_start + w]);
             edt_1d(&f_row, &mut d_row, &mut v_buf, &mut z_buf);
-            for x in 0..w {
-                if d_row[x] <= radius_sq {
-                    out[row_start + x] = 255u8;
-                }
-            }
+            dist_sq[row_start..row_start + w].copy_from_slice(&d_row);
         }
+
+        dist_sq
+    }
+
+    /// Exact 2D Euclidean disk dilation in O(W * H) time using Felzenszwalb-Huttenlocher
+    /// squared Euclidean distance transform.
+    /// Guarantees:
+    /// - Zero panics for any width/height (including 0, 1, odd widths, and 0px edge contact).
+    /// - `radius_px == 0` returns an exact clone of `self`.
+    /// - `self ⊆ self.dilate(r)` for all `r`.
+    pub fn dilate(&self, radius_px: u32) -> Self {
+        if self.width == 0 || self.height == 0 || radius_px == 0 {
+            return self.clone();
+        }
+        if !self.data.iter().any(|&v| v != 0) {
+            return self.clone();
+        }
+
+        let dist_sq = self.distance_squared_map();
+        let radius_sq = (radius_px as f64) * (radius_px as f64) + 1e-9;
+        let out = dist_sq
+            .into_iter()
+            .map(|d| if d <= radius_sq { 255u8 } else { 0u8 })
+            .collect();
 
         Self {
             width: self.width,
@@ -440,6 +454,24 @@ mod tests {
             prop_assert!(mask.is_subset_of(&d_hi));
             // monotonicity: r1 <= r2 => dilate(r1) ⊆ dilate(r2)
             prop_assert!(d_lo.is_subset_of(&d_hi));
+        }
+
+        #[test]
+        fn prop_distance_squared_map_matches_dilate(
+            mask in mask_strategy(49, 49),
+            r in 0u32..=10
+        ) {
+            let dist_sq = mask.distance_squared_map();
+            let dilated = mask.dilate(r);
+            prop_assert_eq!(dist_sq.len(), mask.data.len());
+            let r_sq = (r as f64) * (r as f64) + 1e-9;
+            for (idx, (&d, &m)) in dist_sq.iter().zip(mask.data.iter()).enumerate() {
+                if m != 0 {
+                    prop_assert!((d - 0.0).abs() < 1e-9);
+                }
+                let within_r = d <= r_sq;
+                prop_assert_eq!(within_r, dilated.data[idx] != 0);
+            }
         }
 
         #[test]

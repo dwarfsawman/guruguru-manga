@@ -206,8 +206,8 @@ export const DEFAULT_DECISION_THRESHOLDS: Record<
   },
   "jev-1.16.0": {
     model: "jev-1.16.0",
-    minNoulPassProbability: 0.68,
-    minOverallAuditScore: 0.72,
+    minNoulPassProbability: 0.64,
+    minOverallAuditScore: 0.68,
   },
 };
 

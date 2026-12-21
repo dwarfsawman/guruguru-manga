@@ -29,13 +29,21 @@ import {
   type SpecPageV04,
   type SpecPanelV04,
 } from "../shared/specV04";
+import {
+  renderStylizedSfxSvgFragment,
+  resolveSfxAcousticProfile,
+} from "../shared/sfxStyle";
 import { layoutText, type FontMetricsProvider } from "../shared/textLayout";
 import { renderTextSvg } from "../shared/textSvg";
 import { CommandEngine, NotFoundError } from "./commandEngine";
 import type { MangaStore } from "./db";
 import { resolveFontProvider } from "./fonts";
-import { saveProjectAssetBytes } from "./generationPipeline";
+import {
+  resolveProjectAssetPath,
+  saveProjectAssetBytes,
+} from "./generationPipeline";
 import { buildPdfFromPngPages } from "./pdfExport";
+import { createBinaryRectMaskPng } from "./pngMaskStats";
 import { renderSpecPagePreviewPng } from "./previewRenderer";
 import type { ImageGenerationProvider } from "./providers/types";
 
@@ -209,10 +217,25 @@ function buildDialogueTextSvg(
     align: "center",
     lineSpacing: 1.5,
   };
+  // 1行横書きタイトル/モニターキャプション（例: ALICE//REBOOT, 《SUBJECT A-01》）は、
+  // わずかな縮小で1行に収まるなら不自然な語中折返しを避けて1行のまま配置する。
+  const preferSingleLineHoriz =
+    direction === "horizontal" &&
+    !balloon.text.includes("\n") &&
+    balloon.size[0] >= balloon.size[1] * 1.6 &&
+    Array.from(balloon.text.trim()).length <= 22;
+  let effectiveMaxWidth: number | undefined = maxWidth;
+  if (preferSingleLineHoriz) {
+    const singleLine = layoutText(provider, { text: balloon.text, style });
+    const singleW = Math.max(1e-6, singleLine.bbox.maxX - singleLine.bbox.minX);
+    if (singleW <= availW * 1.25) {
+      effectiveMaxWidth = undefined;
+    }
+  }
   let layout = layoutText(
     provider,
     { text: balloon.text, style },
-    { maxWidth },
+    effectiveMaxWidth !== undefined ? { maxWidth: effectiveMaxWidth } : {},
   );
 
   for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -224,7 +247,11 @@ function buildDialogueTextSvg(
     if (Math.abs(nextSize - fontSize) < 1e-4) break;
     fontSize = nextSize;
     style = { ...style, size: fontSize };
-    layout = layoutText(provider, { text: balloon.text, style }, { maxWidth });
+    layout = layoutText(
+      provider,
+      { text: balloon.text, style },
+      effectiveMaxWidth !== undefined ? { maxWidth: effectiveMaxWidth } : {},
+    );
   }
 
   const fragment = renderTextSvg(
@@ -236,67 +263,41 @@ function buildDialogueTextSvg(
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${widthPx} ${heightPx}" width="${widthPx}" height="${heightPx}"><g transform="scale(${widthPx})">${fragment}</g></svg>`;
 }
 
-function fitSfxFontSize(
-  provider: FontMetricsProvider,
-  text: string,
-  fontId: string,
-  availW: number,
-  availH: number,
-  maxSize: number,
-): number {
-  const unitStyle: TextStyle = {
-    fontId,
-    size: 1,
-    direction: "horizontal",
-    color: "#000000",
-    align: "center",
-  };
-  const unitLayout = layoutText(provider, { text, style: unitStyle });
-  const rawW = Math.max(0.5, unitLayout.bbox.maxX - unitLayout.bbox.minX);
-  const rawH = Math.max(0.5, unitLayout.bbox.maxY - unitLayout.bbox.minY);
-  return Math.max(0.01, Math.min(maxSize, availW / rawW, availH / rawH));
-}
-
 function buildSfxGlyphSvg(
   sfx: SpecPageV04["sfx"][number],
   widthPx: number,
   heightPx: number,
   withInlineOutline = false,
 ): string {
-  const provider = safeFontProvider(sfx.fontId);
-  const availW = Math.max(0.04, sfx.size[0] - sfx.haloWidth * 2) * 0.9;
-  const availH = Math.max(0.03, sfx.size[1] - sfx.haloWidth * 2) * 0.84;
-  const fontSize = fitSfxFontSize(
+  const profile = resolveSfxAcousticProfile(sfx);
+  const effectiveFontId =
+    sfx.fontId === "default" ? profile.fontRole : sfx.fontId;
+  const provider = safeFontProvider(effectiveFontId);
+  const effectiveHalo =
+    profile.haloStyle === "none" ? 0 : sfx.haloWidth * profile.haloScale;
+  const availW = Math.max(0.04, sfx.size[0] - effectiveHalo * 2) * 0.9;
+  const availH = Math.max(0.03, sfx.size[1] - effectiveHalo * 2) * 0.84;
+  const { fragment } = renderStylizedSfxSvgFragment({
     provider,
-    sfx.text,
-    sfx.fontId,
+    text: sfx.text,
+    fontId: effectiveFontId,
+    profile,
     availW,
     availH,
-    0.16,
-  );
-  const style: TextStyle = {
-    fontId: sfx.fontId,
-    size: fontSize,
-    direction: "horizontal",
+    maxFontSize: 0.16,
+    anchor: { x: sfx.center[0], y: sfx.center[1] },
+    rotationRad: sfx.rotation,
     color: sfx.color,
-    align: "center",
-    ...(withInlineOutline
+    ...(withInlineOutline && effectiveHalo > 0
       ? {
           outlineColor: sfx.haloColor,
           outlineWidth: Math.min(
-            0.35,
-            Math.max(0.12, (sfx.haloWidth * 2) / fontSize),
+            0.32,
+            Math.max(0.08, 0.22 * profile.haloScale),
           ),
         }
       : {}),
-  };
-  const layout = layoutText(provider, { text: sfx.text, style });
-  const fragment = renderTextSvg(
-    layout,
-    { x: sfx.center[0], y: sfx.center[1] },
-    sfx.rotation,
-    style,
-  );
+  });
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${widthPx} ${heightPx}" width="${widthPx}" height="${heightPx}"><g transform="scale(${widthPx})">${fragment}</g></svg>`;
 }
 
@@ -368,49 +369,102 @@ export async function renderPageSfxAsset(
   }
 
   const stage = opts.stage ?? sfx.stage;
+  const profile = resolveSfxAcousticProfile(sfx);
+  const effectiveFontId =
+    sfx.fontId === "default" ? profile.fontRole : sfx.fontId;
   const widthPx = Math.max(128, Math.round(sfx.size[0] * 1200));
   const heightPx = Math.max(128, Math.round(sfx.size[1] * 1200));
-  const haloRadiusPx = Math.max(1, Math.round(sfx.haloWidth * 1200));
+  const haloRadiusPx =
+    profile.haloStyle === "none"
+      ? 0
+      : Math.max(1, Math.round(sfx.haloWidth * profile.haloScale * 1200));
+  const allowAutoInvert =
+    sfx.color.toLowerCase() === "#000000" &&
+    sfx.haloColor.toLowerCase() === "#ffffff";
 
-  const provider = safeFontProvider(sfx.fontId);
+  // Resolve owning panel backdrop for luminance-adaptive dark/light SFX halo
+  let backdropImagePath: string | undefined;
+  let backdropSampleNormBounds: [number, number, number, number] | undefined;
+  if (sfx.panelId) {
+    const ownerPanel = page.spec.panels.find((p) => p.id === sfx.panelId);
+    if (ownerPanel?.slotId) {
+      const activeRev = deps.store
+        .listRevisionsForSlot(ownerPanel.slotId)
+        .find((r) => r.isActive);
+      if (activeRev?.imagePath && existsSync(activeRev.imagePath)) {
+        const genBounds = panelGenerationBounds(ownerPanel);
+        const gw = Math.max(1e-4, genBounds[2] - genBounds[0]);
+        const gh = Math.max(1e-4, genBounds[3] - genBounds[1]);
+        const sx0 = sfx.center[0] - sfx.size[0] * 0.5;
+        const sy0 = sfx.center[1] - sfx.size[1] * 0.5;
+        const sx1 = sfx.center[0] + sfx.size[0] * 0.5;
+        const sy1 = sfx.center[1] + sfx.size[1] * 0.5;
+        const nx0 = Math.max(0, Math.min(1, (sx0 - genBounds[0]) / gw));
+        const ny0 = Math.max(0, Math.min(1, (sy0 - genBounds[1]) / gh));
+        const nx1 = Math.max(0, Math.min(1, (sx1 - genBounds[0]) / gw));
+        const ny1 = Math.max(0, Math.min(1, (sy1 - genBounds[1]) / gh));
+        if (nx1 > nx0 + 1e-3 && ny1 > ny0 + 1e-3) {
+          backdropImagePath = activeRev.imagePath;
+          backdropSampleNormBounds = [nx0, ny0, nx1, ny1];
+        }
+      }
+    }
+  }
+
+  const provider = safeFontProvider(effectiveFontId);
   const normH = heightPx / widthPx;
   const haloNorm = (haloRadiusPx * 2) / widthPx;
   const availW = Math.max(0.12, 1 - haloNorm) * 0.9;
   const availH = Math.max(0.08, normH - haloNorm) * 0.84;
-  const fittedSize = fitSfxFontSize(
+  const localGlyph = renderStylizedSfxSvgFragment({
     provider,
-    sfx.text,
-    sfx.fontId,
+    text: sfx.text,
+    fontId: effectiveFontId,
+    profile,
     availW,
     availH,
-    normH * 0.85,
-  );
-  const style: TextStyle = {
-    fontId: sfx.fontId,
-    size: fittedSize,
-    direction: "horizontal",
+    maxFontSize: normH * 0.85,
+    anchor: { x: 0.5, y: normH * 0.5 },
+    rotationRad: sfx.rotation,
     color: sfx.color,
-    align: "center",
-  };
-  const layout = layoutText(provider, { text: sfx.text, style });
-  const localSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${widthPx} ${heightPx}" width="${widthPx}" height="${heightPx}"><g transform="scale(${widthPx})">${renderTextSvg(layout, { x: 0.5, y: normH * 0.5 }, sfx.rotation, style)}</g></svg>`;
+  });
+  const localSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${widthPx} ${heightPx}" width="${widthPx}" height="${heightPx}"><g transform="scale(${widthPx})">${localGlyph.fragment}</g></svg>`;
 
   const scratch = mkdtempSync(join(tmpdir(), "guruguru-sfx-"));
   try {
     let finalBytes: Uint8Array;
     if (stage === "clean" && deps.imageProvider) {
-      // Step 1: Plain glyph guide PNG (halo = 0)
+      // Step 1: 64px-snapped opaque white-background glyph guide PNG + white mask PNG for FLUX 3 VAE (16px multiple)
+      const genWidthPx = Math.max(256, Math.round(widthPx / 64) * 64);
+      const genHeightPx = Math.max(256, Math.round(heightPx / 64) * 64);
+      const genNormH = genHeightPx / genWidthPx;
+      const guideGlyph = renderStylizedSfxSvgFragment({
+        provider,
+        text: sfx.text,
+        fontId: effectiveFontId,
+        profile,
+        availW: 0.84,
+        availH: genNormH * 0.78,
+        maxFontSize: genNormH * 0.8,
+        anchor: { x: 0.5, y: genNormH * 0.5 },
+        rotationRad: sfx.rotation,
+        color: sfx.color,
+      });
+      const guideSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${genWidthPx} ${genHeightPx}" width="${genWidthPx}" height="${genHeightPx}"><rect width="${genWidthPx}" height="${genHeightPx}" fill="#ffffff"/><g transform="scale(${genWidthPx})">${guideGlyph.fragment}</g></svg>`;
+
       const guideManifest = join(scratch, "guide_manifest.json");
       const guidePng = join(scratch, "guide.png");
       await Bun.write(
         guideManifest,
         JSON.stringify({
           stage: "draft",
-          widthPx,
-          heightPx,
-          glyphSvg: localSvg,
+          widthPx: genWidthPx,
+          heightPx: genHeightPx,
+          glyphSvg: guideSvg,
           haloColor: "#ffffff",
           haloRadiusPx: 0,
+          haloStyle: "none",
+          allowAutoInvert: false,
         }),
       );
       await runCompositorCli(compositorBin, [
@@ -421,19 +475,28 @@ export async function renderPageSfxAsset(
         guidePng,
       ]);
 
-      // Step 2: Stylized FLUX pass guided by plain glyph image
+      const maskPng = join(scratch, "sfx_mask.png");
+      const maskBytes = await createBinaryRectMaskPng(genWidthPx, genHeightPx, [
+        0,
+        0,
+        genWidthPx,
+        genHeightPx,
+      ]);
+      await Bun.write(maskPng, maskBytes);
+
+      // Step 2: Stylized FLUX pass guided by visible dark-on-white glyph image
       const stylized = await deps.imageProvider.inpaintRegion({
         slotId: `sfx_${sfx.id}`,
         sourceImagePath: guidePng,
-        maskImagePath: guidePng,
-        prompt: `hand-lettered Japanese manga sound effect "${sfx.text}", dramatic brush ink on pure white background`,
-        denoise: 0.55,
+        maskImagePath: maskPng,
+        prompt: `keep the exact Japanese manga sound effect lettering "${sfx.text}" in black ink on a pure solid white background, ${profile.cleanPromptStyle}, no background scenery, no extra letters`,
+        denoise: profile.cleanDenoise,
         seed: opts.seed ?? 3030,
       });
       const stylizedPath = join(scratch, "stylized.png");
       await Bun.write(stylizedPath, stylized.pngBytes);
 
-      // Step 3: Rust alpha extraction + dilated white halo
+      // Step 3: Rust alpha extraction + acoustic/luminance-adaptive halo at target (widthPx, heightPx)
       const cleanManifest = join(scratch, "clean_manifest.json");
       const outPng = join(scratch, "clean_rgba.png");
       await Bun.write(
@@ -445,6 +508,11 @@ export async function renderPageSfxAsset(
           sourceImagePath: stylizedPath,
           haloColor: sfx.haloColor,
           haloRadiusPx,
+          haloStyle: profile.haloStyle,
+          allowAutoInvert,
+          ...(backdropImagePath
+            ? { backdropImagePath, backdropSampleNormBounds }
+            : {}),
         }),
       );
       await runCompositorCli(compositorBin, [
@@ -467,6 +535,11 @@ export async function renderPageSfxAsset(
           glyphSvg: localSvg,
           haloColor: sfx.haloColor,
           haloRadiusPx,
+          haloStyle: profile.haloStyle,
+          allowAutoInvert,
+          ...(backdropImagePath
+            ? { backdropImagePath, backdropSampleNormBounds }
+            : {}),
         }),
       );
       await runCompositorCli(compositorBin, [
@@ -513,6 +586,7 @@ async function buildPagePsdManifest(
     store: MangaStore;
     imageProvider?: ImageGenerationProvider;
   },
+  projectId: string,
   page: { id: string; spec: SpecPageV04 },
   opts: {
     dpi: 350 | 600;
@@ -520,10 +594,12 @@ async function buildPagePsdManifest(
     heightPx: number;
     toneMode: "color" | "grayscale" | "halftone";
   },
-  scratch: string,
+  _scratch: string,
 ): Promise<Record<string, unknown>> {
   const { widthPx, heightPx, dpi, toneMode } = opts;
   const scale = widthPx;
+  const project = deps.store.getProject(projectId);
+  const castById = new Map((project?.casts ?? []).map((c) => [c.id, c]));
   const slotImages = resolveSlotActiveImageMap(deps.store, page.spec);
 
   const panelsManifest = [];
@@ -545,46 +621,102 @@ async function buildPagePsdManifest(
     const artImagePath = panel.slotId
       ? (slotImages[panel.slotId] ?? null)
       : null;
+    const activeRevision = panel.slotId
+      ? deps.store.listRevisionsForSlot(panel.slotId).find((r) => r.isActive)
+      : undefined;
 
     let protrusionEntry: Record<string, unknown> | null = null;
-    if (panel.protrusion) {
+    if (panel.protrusion || panel.role === "figure") {
       let birefnetMaskPath: string | null = null;
       let sam3PawnMaskPath: string | null = null;
       if (artImagePath && existsSync(artImagePath) && deps.imageProvider) {
-        const cutout = await deps.imageProvider.cutoutBiRefNet({
-          slotId: panel.slotId ?? panel.id,
-          sourceImagePath: artImagePath,
-        });
-        birefnetMaskPath = join(scratch, `${panel.id}_birefnet_mask.png`);
-        await Bun.write(birefnetMaskPath, cutout.alphaMaskPngBytes);
+        const providerTag = deps.imageProvider.id.replace(
+          /[^a-zA-Z0-9_-]/g,
+          "_",
+        );
+        const revTag = (activeRevision?.id ?? panel.id).replace(
+          /[^a-zA-Z0-9_-]/g,
+          "_",
+        );
+        const birefCacheRel = `masks/cache_${providerTag}_${revTag}_birefnet.png`;
+        const cachedBiref = resolveProjectAssetPath(
+          deps.store,
+          projectId,
+          birefCacheRel,
+        );
+        if (cachedBiref && existsSync(cachedBiref)) {
+          birefnetMaskPath = cachedBiref;
+        } else {
+          const cutout = await deps.imageProvider.cutoutBiRefNet({
+            slotId: panel.slotId ?? panel.id,
+            sourceImagePath: artImagePath,
+          });
+          birefnetMaskPath = await saveProjectAssetBytes(
+            deps.store,
+            projectId,
+            birefCacheRel,
+            cutout.alphaMaskPngBytes,
+          );
+        }
 
         // Multi-character breakout: intersect with SAM3 detection on allowBreakout pawn(s)
         const breakoutPawn = panel.subjects.find((s) => s.allowBreakout);
-        if (panel.subjects.length > 1 && breakoutPawn) {
-          const snapped = snapPanelCanvasDimensions(
-            genBounds[2] - genBounds[0],
-            genBounds[3] - genBounds[1],
+        if (panel.protrusion && panel.subjects.length > 1 && breakoutPawn) {
+          const breakoutCast = castById.get(breakoutPawn.castId);
+          const targetNoun =
+            breakoutCast &&
+            /\b(mecha|robot|mech|drone|tower)\b/i.test(
+              breakoutCast.appearancePrompt,
+            )
+              ? "robot"
+              : "person";
+          const sam3CacheRel = `masks/cache_${providerTag}_${revTag}_${breakoutPawn.id}_sam3.png`;
+          const cachedSam3 = resolveProjectAssetPath(
+            deps.store,
+            projectId,
+            sam3CacheRel,
           );
-          const proj = projectPawnToCanvas(breakoutPawn, genBounds, snapped);
-          const sam3 = await deps.imageProvider.detectSam3({
-            slotId: panel.slotId ?? panel.id,
-            sourceImagePath: artImagePath,
-            targetNoun: "person",
-            ...(proj ? { restrictPixelBBox: proj.pixelBBox } : {}),
-          });
-          sam3PawnMaskPath = join(scratch, `${panel.id}_sam3_breakout.png`);
-          await Bun.write(sam3PawnMaskPath, sam3.maskPngBytes);
+          if (cachedSam3 && existsSync(cachedSam3)) {
+            sam3PawnMaskPath = cachedSam3;
+          } else {
+            const snapped = snapPanelCanvasDimensions(
+              genBounds[2] - genBounds[0],
+              genBounds[3] - genBounds[1],
+            );
+            const proj = projectPawnToCanvas(breakoutPawn, genBounds, snapped);
+            const sam3 = await deps.imageProvider.detectSam3({
+              slotId: panel.slotId ?? panel.id,
+              sourceImagePath: artImagePath,
+              targetNoun,
+              ...(proj ? { restrictPixelBBox: proj.pixelBBox } : {}),
+            });
+            sam3PawnMaskPath = await saveProjectAssetBytes(
+              deps.store,
+              projectId,
+              sam3CacheRel,
+              sam3.maskPngBytes,
+            );
+          }
         }
       }
-      protrusionEntry = {
-        allowedBoundsPx: generationBoundsPx,
-        frameKnockoutHaloPx: Math.max(
-          2,
-          Math.round(panel.protrusion.frameKnockoutHalo * scale),
-        ),
-        birefnetMaskPath,
-        sam3PawnMaskPath,
-      };
+      if (panel.protrusion) {
+        protrusionEntry = {
+          allowedBoundsPx: generationBoundsPx,
+          frameKnockoutHaloPx: Math.max(
+            2,
+            Math.round(panel.protrusion.frameKnockoutHalo * scale),
+          ),
+          birefnetMaskPath,
+          sam3PawnMaskPath,
+        };
+      } else if (panel.role === "figure" && birefnetMaskPath) {
+        protrusionEntry = {
+          allowedBoundsPx: generationBoundsPx,
+          frameKnockoutHaloPx: Math.max(2, Math.round(0.006 * scale)),
+          birefnetMaskPath,
+          sam3PawnMaskPath: null,
+        };
+      }
     }
 
     panelsManifest.push({
@@ -597,21 +729,31 @@ async function buildPagePsdManifest(
     });
   }
 
-  const sfxItems = page.spec.sfx.map((sfx) => ({
-    id: sfx.id,
-    boundsPx: [
-      (sfx.center[0] - sfx.size[0] * 0.5) * scale,
-      (sfx.center[1] - sfx.size[1] * 0.5) * scale,
-      (sfx.center[0] + sfx.size[0] * 0.5) * scale,
-      (sfx.center[1] + sfx.size[1] * 0.5) * scale,
-    ],
-    imagePath: sfx.renderedAssetPath ?? null,
-    glyphSvg: sfx.renderedAssetPath
-      ? null
-      : buildSfxGlyphSvg(sfx, widthPx, heightPx),
-    haloColor: sfx.haloColor,
-    haloRadiusPx: Math.max(1, Math.round(sfx.haloWidth * scale)),
-  }));
+  const sfxItems = page.spec.sfx.map((sfx) => {
+    const profile = resolveSfxAcousticProfile(sfx);
+    return {
+      id: sfx.id,
+      boundsPx: [
+        (sfx.center[0] - sfx.size[0] * 0.5) * scale,
+        (sfx.center[1] - sfx.size[1] * 0.5) * scale,
+        (sfx.center[0] + sfx.size[0] * 0.5) * scale,
+        (sfx.center[1] + sfx.size[1] * 0.5) * scale,
+      ],
+      imagePath: sfx.renderedAssetPath ?? null,
+      glyphSvg: sfx.renderedAssetPath
+        ? null
+        : buildSfxGlyphSvg(sfx, widthPx, heightPx),
+      haloColor: sfx.haloColor,
+      haloRadiusPx:
+        profile.haloStyle === "none"
+          ? 0
+          : Math.max(1, Math.round(sfx.haloWidth * profile.haloScale * scale)),
+      haloStyle: profile.haloStyle,
+      allowAutoInvert:
+        sfx.color.toLowerCase() === "#000000" &&
+        sfx.haloColor.toLowerCase() === "#ffffff",
+    };
+  });
 
   const balloons = page.spec.balloons.map((balloon) => {
     const svgs = buildBalloonLayerSvgs(balloon, widthPx, heightPx);
@@ -689,6 +831,7 @@ export async function exportPagePsdBytes(
   try {
     const manifest = await buildPagePsdManifest(
       deps,
+      opts.projectId,
       page,
       { dpi, widthPx, heightPx, toneMode },
       scratch,
@@ -740,6 +883,7 @@ export async function exportPagePngBytes(
     try {
       const manifest = await buildPagePsdManifest(
         deps,
+        opts.projectId,
         page,
         { dpi: 350, widthPx, heightPx, toneMode },
         scratch,

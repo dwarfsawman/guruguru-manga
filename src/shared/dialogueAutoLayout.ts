@@ -52,11 +52,12 @@ export interface DialogueAutoLayoutItem {
   orderIndex: number;
   /** 既に割当済みなら、そのコマを自動分配より優先する。 */
   preferredPanelId?: string | null;
-  /**
-   * 人間ゲート(ネームスタジオ)でドラッグ指定した吹き出し中心のヒント(page 座標)。
+  /** 人間ゲート(ネームスタジオ)でドラッグ指定した吹き出し中心のヒント(page 座標)。
    * 指定時は候補生成でこの位置自体を候補に加え、近傍を強く優先する(ハード制約は従来どおり)。
    */
   preferredCenter?: PageVec | null;
+  /** 話者ポーンの頭部/中心位置(page 座標)。同コマ複数話者時に話者側へ寄せるソフトヒント。 */
+  speakerAnchor?: PageVec | null;
   /** 自動漫画など密度が高いページ向けの文字倍率。通常UIは1。 */
   fontScale?: number;
   /**
@@ -85,8 +86,12 @@ export interface DialogueAvoidZone {
   y: number;
   width: number;
   height: number;
-  /** 警告文言などの表示用(例: "顔", "立ち絵")。 */
+  /** 警告文言などの表示用(例: "顔", "立ち絵", "SFX")。 */
   label?: string;
+  /** 緩和パスでの回避重み(既定 1。SFX 等の強い回避領域は 2 を指定可能)。 */
+  weight?: number;
+  /** true の場合、relax パスでも重なりを禁止し、最終非常時パスでのみ許可する（SFX・顔コア等）。 */
+  hard?: boolean;
 }
 
 export interface DialogueAutoLayoutInput {
@@ -103,6 +108,13 @@ export interface DialogueAutoLayoutInput {
    * 未指定なら無制限(従来挙動)。
    */
   maxPanelCoverageRatio?: number;
+  /** 候補探索グリッド解像度（未指定時は従来通り 6×6）。 */
+  candidateGrid?: number;
+  /**
+   * ページ外周余白に接するコマで、外周側マージンへ最大 0.026 まで吹き出しを少し乗せることを許可する
+   * （商業漫画の「コマ枠乗せ」により顔アップのコマでも顔を隠さず配置できる。未指定時は従来通り false）。
+   */
+  allowPageMarginOverhang?: boolean;
 }
 
 export interface DialogueAutoLayoutAssignment {
@@ -425,6 +437,14 @@ interface Candidate {
   score: number;
 }
 
+interface WeightedAvoidBox {
+  box: Box;
+  weight: number;
+  hard: boolean;
+}
+
+type AvoidPassMode = "strict" | "relaxed" | "emergency";
+
 interface CandidateSearchArgs {
   bounds: [number, number, number, number]; // x0,y0,x1,y1(候補を探す領域)
   size: PageVec;
@@ -434,12 +454,16 @@ interface CandidateSearchArgs {
   insidePanelCheck?: (point: [number, number]) => boolean;
   avoidPanelBoxes?: [number, number, number, number][]; // narration: コマの上に極力置かない
   anchorHint?: PageVec | null; // 同一話者近接ボーナスの基準点
+  /** 話者ポーンの頭部/中心座標(同コマ内で話者側へ寄せるソフトヒント)。 */
+  speakerAnchor?: PageVec | null;
   /** 人間指定の中心ヒント。グリッドに加え位置そのものも候補化し、近傍へ強いボーナスを与える。 */
   preferredCenter?: PageVec | null;
-  /** 顔・立ち絵などの回避領域。avoidHard=true なら重なる候補を除外、false ならスコア減点のみ。 */
-  avoidZones?: Box[];
+  /** 顔・立ち絵・SFXなどの回避領域。strict は全回避、relaxed は hard 指定のみ禁止、emergency は全ソフト減点。 */
+  avoidZones?: WeightedAvoidBox[];
   avoidHard?: boolean;
-  /** 同一コマ内に先に配置された吹き出し位置列（読み順の単調性を保つソフト制約に使用）。 */
+  passMode?: AvoidPassMode;
+  candidateGrid?: number;
+  /** 同一コマ内に先に配置された吹き出し位置列（読み順の単調性を保つ制約に使用）。 */
   priorPanelPositions?: PageVec[];
   /** 同一コマ内に後続の吹き出しが残っているか（RTL で最初の吹き出しが左端を先に占有するのを防ぐ）。 */
   hasRemainingInPanel?: boolean;
@@ -467,25 +491,40 @@ function preferredCenterBonus(position: PageVec, preferred: PageVec): number {
  * (グリッドは行列カウンタから、preferredCenter はクランプ後座標から -- 浮動小数の演算順序を
  * 変えないため、ここでは再計算しない)。
  */
-function violatesPanelReadingOrder(
+function evaluatePanelReadingOrder(
   position: PageVec,
   size: PageVec,
   priors: readonly PageVec[],
   direction: "rtl" | "ltr",
-): boolean {
+): { hardViolation: boolean; verticalInversionPenalty: number } {
   const sameColSpan = Math.max(0.06, size.x * 0.55);
+  let verticalInversionPenalty = 0;
   for (const prev of priors) {
     const dx = position.x - prev.x;
     const dy = position.y - prev.y;
     if (direction === "rtl") {
-      if (dx > 0.02) return true;
-      if (dx > -sameColSpan && dy < -0.015) return true;
+      // 後続吹き出しが先行より右に戻る、または同列で上へ逆走するのは厳禁
+      if (dx > 0.015)
+        return { hardViolation: true, verticalInversionPenalty: 0 };
+      if (dx > -sameColSpan && dy < -0.015) {
+        return { hardViolation: true, verticalInversionPenalty: 0 };
+      }
     } else {
-      if (dx < -0.02) return true;
-      if (dx < sameColSpan && dy < -0.015) return true;
+      if (dx < -0.015)
+        return { hardViolation: true, verticalInversionPenalty: 0 };
+      if (dx < sameColSpan && dy < -0.015) {
+        return { hardViolation: true, verticalInversionPenalty: 0 };
+      }
+    }
+    // 異列でも後続が先行より大きく上（例: 先行が右下・後続が左上）だと上下読み順が逆転する
+    if (dy < -0.06) {
+      verticalInversionPenalty = Math.max(
+        verticalInversionPenalty,
+        18 * Math.min(2, -dy / 0.12),
+      );
     }
   }
-  return false;
+  return { hardViolation: false, verticalInversionPenalty };
 }
 
 function evaluateCandidate(
@@ -502,6 +541,7 @@ function evaluateCandidate(
     insidePanelCheck,
     avoidPanelBoxes,
     anchorHint,
+    speakerAnchor,
     preferredCenter,
     avoidZones,
     avoidHard,
@@ -527,9 +567,16 @@ function evaluateCandidate(
   if (obstacles.some((obstacle) => boxesOverlap(candidateBox, obstacle))) {
     return null;
   }
-  const orderViolated =
-    Boolean(priorPanelPositions && priorPanelPositions.length > 0) &&
-    violatesPanelReadingOrder(position, size, priorPanelPositions!, direction);
+  const orderEval =
+    priorPanelPositions && priorPanelPositions.length > 0
+      ? evaluatePanelReadingOrder(
+          position,
+          size,
+          priorPanelPositions,
+          direction,
+        )
+      : { hardViolation: false, verticalInversionPenalty: 0 };
+  const orderViolated = orderEval.hardViolation;
   // Early balloons in a multi-balloon panel must not greedily occupy the exit side (left half in RTL / right half in LTR),
   // otherwise subsequent balloons have no room on the exit side and get pushed back to the entry side (inverting order).
   const panelSpanX = Math.max(1e-6, args.bounds[2] - args.bounds[0]);
@@ -538,36 +585,50 @@ function evaluateCandidate(
     (direction === "rtl"
       ? position.x < args.bounds[0] + panelSpanX * 0.45
       : position.x > args.bounds[2] - panelSpanX * 0.45);
-  if ((orderViolated || exitSideBlocked) && avoidHard) {
+  if (
+    (orderViolated ||
+      exitSideBlocked ||
+      orderEval.verticalInversionPenalty >= 18) &&
+    avoidHard
+  ) {
     return null;
   }
-  // 回避領域(顔・立ち絵): strict パスでは重なる候補を候補から外す。relax パスでは
-  // 重なり面積比に応じた強い減点(上部優先スコアの振れ幅 2 を上回る 6)で「なるべく外す」。
+  // 回避領域(顔・立ち絵・SFX): strict パスでは全回避領域を除外。relaxed パスでは
+  // `zone.hard`（SFX・顔コア）のみハード除外しつつ他は減点。emergency パスのみ全ソフト減点。
+  const effectivePassMode: AvoidPassMode =
+    args.passMode ?? (avoidHard ? "strict" : "relaxed");
   let avoidPenalty = 0;
   if (avoidZones && avoidZones.length > 0) {
     const candidateArea = Math.max(1e-9, size.x * size.y);
-    let overlapped = 0;
+    let weightedOverlap = 0;
     for (const zone of avoidZones) {
-      overlapped += overlapArea(candidateBox, zone);
-    }
-    if (overlapped > 0) {
-      if (avoidHard) {
-        return null;
+      const area = overlapArea(candidateBox, zone.box);
+      if (area > 0) {
+        if (
+          effectivePassMode === "strict" ||
+          (effectivePassMode === "relaxed" && zone.hard)
+        ) {
+          return null;
+        }
+        weightedOverlap +=
+          (area / candidateArea) * zone.weight * (zone.hard ? 2.5 : 1);
       }
-      avoidPenalty = 6 * Math.min(1, overlapped / candidateArea);
+    }
+    if (weightedOverlap > 0) {
+      avoidPenalty = Math.min(48, 18 * weightedOverlap);
     }
   }
 
-  // ソフト制約スコア: コマ上部優先(y が小さいほど高得点)、reading direction 優先方向(scanTx=0 が読み始め側)、
-  // 同一コマ内の先行吹き出しに対する読み順単調性(avoidPenalty=6 を上回る -15)、avoidPanelBoxes との重なり回避(narration)、
-  // 同一コマ話者近接ボーナス、preferredCenter 近傍ボーナス、サイズが大きいほど微減点。
+  // ソフト制約スコア: 読み順逆転禁止(-48)・上下読み順逆転(-18..-36)・顔/SFX回避(-16..-34)・
+  // 出口側占有抑止(-14)・コマ上部優先(-2*ty)・走査方向(-0.3*scanTx)・話者側近接ボーナス(+1.8)。
   let score = 0;
   score -= avoidPenalty;
   if (orderViolated) {
-    score -= 15;
+    score -= 48;
   }
+  score -= orderEval.verticalInversionPenalty;
   if (exitSideBlocked) {
-    score -= 10;
+    score -= 14;
   }
   score -= ty * 2; // 上部優先(row=0 が最上段)
   score -= scanTx * 0.3; // 走査方向(0=読み始め側→1=読み終わり側)をスコアに反映
@@ -597,6 +658,19 @@ function evaluateCandidate(
     );
     score += Math.max(0, 0.25 - dist * 0.5);
   }
+  if (
+    speakerAnchor &&
+    speakerAnchor.x >= args.bounds[0] - 0.05 &&
+    speakerAnchor.x <= args.bounds[2] + 0.05 &&
+    speakerAnchor.y >= args.bounds[1] - 0.05 &&
+    speakerAnchor.y <= args.bounds[3] + 0.05
+  ) {
+    const dist = Math.hypot(
+      position.x - speakerAnchor.x,
+      position.y - speakerAnchor.y,
+    );
+    score += Math.max(0, 1.4 - dist * 2.4);
+  }
   if (preferredCenter) {
     score += preferredCenterBonus(position, preferredCenter);
   }
@@ -618,12 +692,13 @@ function searchBestCandidate(args: CandidateSearchArgs): PageVec | null {
     return null;
   }
 
+  const grid = Math.max(2, Math.round(args.candidateGrid ?? CANDIDATE_GRID));
   const candidates: Candidate[] = [];
-  for (let row = 0; row < CANDIDATE_GRID; row += 1) {
-    const ty = CANDIDATE_GRID === 1 ? 0 : row / (CANDIDATE_GRID - 1);
+  for (let row = 0; row < grid; row += 1) {
+    const ty = grid === 1 ? 0 : row / (grid - 1);
     const y = minY + ty * (maxY - minY);
-    for (let col = 0; col < CANDIDATE_GRID; col += 1) {
-      const tx = CANDIDATE_GRID === 1 ? 0 : col / (CANDIDATE_GRID - 1);
+    for (let col = 0; col < grid; col += 1) {
+      const tx = grid === 1 ? 0 : col / (grid - 1);
       // RTL は右寄り(x が大きい方)から、LTR は左寄りから優先して走査する。
       // tx=0 が常に「読み始め側」(RTL=右端, LTR=左端)なので evaluateCandidate へは tx を渡す。
       const effectiveTx = direction === "rtl" ? 1 - tx : tx;
@@ -678,8 +753,9 @@ interface PageWideSearchArgs {
   avoidPanelBoxes?: [number, number, number, number][];
   anchorHint: PageVec | null;
   preferredCenter: PageVec | null;
-  avoidZones: Box[];
-  relaxed: boolean;
+  avoidZones: WeightedAvoidBox[];
+  passMode: AvoidPassMode;
+  candidateGrid?: number;
   random: () => number;
 }
 
@@ -701,7 +777,9 @@ function searchPageWideVariants(
       anchorHint: args.anchorHint,
       preferredCenter: args.preferredCenter,
       avoidZones: args.avoidZones,
-      avoidHard: !args.relaxed,
+      avoidHard: args.passMode === "strict",
+      passMode: args.passMode,
+      candidateGrid: args.candidateGrid,
       random: args.random,
     });
     if (found) {
@@ -871,7 +949,7 @@ export function runDialogueAutoLayout(
 
   // 顔・立ち絵などの回避領域とコマ専有率上限。どちらも未指定なら従来と完全に同じ経路を通る
   // (passes が [false] の1周だけになり、avoidZones も空なので PRNG の消費列も変わらない)。
-  const avoidZoneBoxes: Box[] = (input.avoidZones ?? [])
+  const avoidZoneBoxes: WeightedAvoidBox[] = (input.avoidZones ?? [])
     .filter(
       (zone) =>
         [zone.x, zone.y, zone.width, zone.height].every((value) =>
@@ -881,18 +959,34 @@ export function runDialogueAutoLayout(
         zone.height > 0,
     )
     .map((zone) => ({
-      x0: zone.x,
-      y0: zone.y,
-      x1: zone.x + zone.width,
-      y1: zone.y + zone.height,
+      box: {
+        x0: zone.x,
+        y0: zone.y,
+        x1: zone.x + zone.width,
+        y1: zone.y + zone.height,
+      },
+      weight:
+        typeof zone.weight === "number" &&
+        Number.isFinite(zone.weight) &&
+        zone.weight > 0
+          ? zone.weight
+          : 1,
+      hard: Boolean(zone.hard),
     }));
   const coverageLimit =
     typeof input.maxPanelCoverageRatio === "number" &&
     Number.isFinite(input.maxPanelCoverageRatio)
       ? Math.min(1, Math.max(0.05, input.maxPanelCoverageRatio))
       : null;
+  const candidateGrid = input.candidateGrid;
+  const allowMarginOverhang = Boolean(input.allowPageMarginOverhang);
+  const hasHardAvoidZone = avoidZoneBoxes.some((z) => z.hard);
   const constraintsActive = avoidZoneBoxes.length > 0 || coverageLimit !== null;
-  const passes: boolean[] = constraintsActive ? [false, true] : [false];
+  const passes: AvoidPassMode[] = constraintsActive
+    ? hasHardAvoidZone
+      ? ["strict", "relaxed", "emergency"]
+      : ["strict", "relaxed"]
+    : ["strict"];
   const panelAreas = panelBoundsList.map(([x0, y0, x1, y1]) =>
     Math.max(1e-9, (x1 - x0) * (y1 - y0)),
   );
@@ -1005,7 +1099,7 @@ export function runDialogueAutoLayout(
 
     if (item.semanticKind === "narration" && !hasPreferredPanel) {
       // ページ全体候補(コマ非依存)。コマの上に極力被らないようスコアで回避する。
-      for (const relaxed of passes) {
+      for (const passMode of passes) {
         const found = searchPageWideVariants({
           variants,
           direction: layout.readingDirection,
@@ -1015,20 +1109,21 @@ export function runDialogueAutoLayout(
           anchorHint,
           preferredCenter: item.preferredCenter ?? null,
           avoidZones: avoidZoneBoxes,
-          relaxed,
+          passMode,
+          candidateGrid,
           random,
         });
         if (found) {
           position = found.position;
           size = found.size;
-          relaxedUsed = relaxed;
+          relaxedUsed = passMode !== "strict";
           break;
         }
       }
     } else if (panelIndex === null || orderedPanels.length === 0) {
       // dialogue/monologue はコマが無ければ配置不能。sfx はページ全体候補へフォールバックする。
       if (allowsPageWideFallback) {
-        for (const relaxed of passes) {
+        for (const passMode of passes) {
           const found = searchPageWideVariants({
             variants,
             direction: layout.readingDirection,
@@ -1038,13 +1133,14 @@ export function runDialogueAutoLayout(
             anchorHint,
             preferredCenter: item.preferredCenter ?? null,
             avoidZones: avoidZoneBoxes,
-            relaxed,
+            passMode,
+            candidateGrid,
             random,
           });
           if (found) {
             position = found.position;
             size = found.size;
-            relaxedUsed = relaxed;
+            relaxedUsed = passMode !== "strict";
             break;
           }
         }
@@ -1074,13 +1170,48 @@ export function runDialogueAutoLayout(
       const [bx0, by0, bx1, by1] = bounds;
       const panelWidth = Math.max(1e-6, bx1 - bx0);
       const panelHeight = Math.max(1e-6, by1 - by0);
-      const insidePanelCheck = (point: [number, number]) =>
-        pointInPanelShape(point, targetPanel!.shape);
+      // ページ外周余白に面した辺のみ最大 0.026 まで「コマ枠乗せ」探索を許可（隣接コマ側ガターへは越境しない）
+      const OVERHANG = 0.026;
+      const overhangLeft = allowMarginOverhang && bx0 <= 0.055;
+      const overhangRight = allowMarginOverhang && bx1 >= 0.945;
+      const overhangTop = allowMarginOverhang && by0 <= 0.055;
+      const overhangBottom =
+        allowMarginOverhang && by1 >= layout.page.height - 0.055;
+      const searchBounds: [number, number, number, number] = allowMarginOverhang
+        ? [
+            overhangLeft ? Math.max(0.006, bx0 - OVERHANG) : bx0,
+            overhangTop ? Math.max(0.006, by0 - OVERHANG) : by0,
+            overhangRight ? Math.min(0.994, bx1 + OVERHANG) : bx1,
+            overhangBottom
+              ? Math.min(layout.page.height - 0.006, by1 + OVERHANG)
+              : by1,
+          ]
+        : bounds;
+      const insidePanelCheck = allowMarginOverhang
+        ? (point: [number, number]) => {
+            const clampedX = Math.min(
+              overhangRight ? bx1 - 0.002 : Number.POSITIVE_INFINITY,
+              Math.max(
+                overhangLeft ? bx0 + 0.002 : Number.NEGATIVE_INFINITY,
+                point[0],
+              ),
+            );
+            const clampedY = Math.min(
+              overhangBottom ? by1 - 0.002 : Number.POSITIVE_INFINITY,
+              Math.max(
+                overhangTop ? by0 + 0.002 : Number.NEGATIVE_INFINITY,
+                point[1],
+              ),
+            );
+            return pointInPanelShape([clampedX, clampedY], targetPanel!.shape);
+          }
+        : (point: [number, number]) =>
+            pointInPanelShape(point, targetPanel!.shape);
       let placedPanelIndex = index;
 
-      // strict(回避領域=ハード除外・専有率上限あり)→ relax(回避領域=減点のみ・専有率無視)の
-      // 二段で探す。制約が無効(passes=[false])なら従来と同一の1周。
-      for (const relaxed of passes) {
+      // strict(全回避=ハード・専有率上限あり) → relaxed(hard回避のみ維持) → emergency(全減点のみ)
+      for (const passMode of passes) {
+        const relaxed = passMode !== "strict";
         for (const variant of variants) {
           if (
             variant.x > panelWidth * AUTO_LAYOUT_MAX_PANEL_SIZE_RATIO ||
@@ -1096,16 +1227,19 @@ export function runDialogueAutoLayout(
           const hasRemainingInPanel =
             priorInPanel.length + 1 < (totalItemsByPanel.get(index) ?? 1);
           const found = searchBestCandidate({
-            bounds,
+            bounds: searchBounds,
             size: variant,
             direction: layout.readingDirection,
             obstacles,
             pageBounds,
             insidePanelCheck,
             anchorHint,
+            speakerAnchor: item.speakerAnchor ?? null,
             preferredCenter: item.preferredCenter ?? null,
             avoidZones: avoidZoneBoxes,
             avoidHard: !relaxed,
+            passMode,
+            candidateGrid,
             priorPanelPositions: priorInPanel,
             hasRemainingInPanel,
             random,
@@ -1119,10 +1253,6 @@ export function runDialogueAutoLayout(
         }
 
         if (!position && !allowsPageWideFallback && !hasPreferredPanel) {
-          // 担当コマに空きが無い場合のフォールバック: 発話順とコマ順の単調性(order_index 昇順で
-          // panelId のコマ順が逆転しない)を壊さない範囲で後続コマへの配置を試みる -- 探索範囲は
-          // 「直前に panel ベースで配置した発話のコマ index の次」以降、かつ「担当 index+2」まで。
-          // sfx は既存のページ全体フォールバック(担当コマ近傍優先)を維持するため対象外にする。
           const fallbackStart = Math.max(index + 1, lastAssignedPanelIndex + 1);
           const fallbackEnd = Math.min(orderedPanels.length - 1, index + 2);
           for (
@@ -1162,6 +1292,8 @@ export function runDialogueAutoLayout(
                 preferredCenter: item.preferredCenter ?? null,
                 avoidZones: avoidZoneBoxes,
                 avoidHard: !relaxed,
+                passMode,
+                candidateGrid,
                 random,
               });
               if (found) {
@@ -1190,7 +1322,8 @@ export function runDialogueAutoLayout(
             anchorHint: panelCenter,
             preferredCenter: item.preferredCenter ?? null,
             avoidZones: avoidZoneBoxes,
-            relaxed,
+            passMode,
+            candidateGrid,
             random,
           });
           if (found) {

@@ -117,8 +117,12 @@ export interface PanelDemand {
   preferredAspect: "wide" | "tall" | "square" | "any";
   /** 必須条件。明示的な演出指定がある場合のみ。 */
   requiredRole?: "figure";
+  /** ぶち抜き予定辺（`top`/`right`/`bottom`/`left`）。各辺に十分なページ内余白があるスロットを優先する。 */
+  protrusionEdges?: ReadonlyArray<"top" | "right" | "bottom" | "left">;
   /** 希望条件(不一致はソフトコスト)。 */
   preferredPresentation?: "framed" | "bleed";
+  /** アクション・緊張場面で斜めガター多角形レイアウトを優先するか（省略時は中立=コスト0）。 */
+  preferDiagonal?: boolean;
 }
 
 /** visualScale と台詞量から PanelDemand を組み立てる(サーバー/クライアント共通)。 */
@@ -128,7 +132,10 @@ export function buildPanelDemand(input: {
   balloonCount: number;
   /** 最長吹き出しの文字数。省略時は均等割り(呼び出し側が行ごとの長さを持たない旧経路)。 */
   maxBalloonCharacters?: number;
+  preferredAspect?: "wide" | "tall" | "square" | "any";
   requiredRole?: "figure";
+  protrusionEdges?: ReadonlyArray<"top" | "right" | "bottom" | "left">;
+  preferDiagonal?: boolean;
 }): PanelDemand {
   const visualScale = input.visualScale ?? "medium";
   return {
@@ -143,8 +150,12 @@ export function buildPanelDemand(input: {
         ? Math.ceil(input.totalCharacters / input.balloonCount)
         : 0),
     balloonCount: input.balloonCount,
-    preferredAspect: "any",
+    preferredAspect: input.preferredAspect ?? "any",
     ...(input.requiredRole ? { requiredRole: input.requiredRole } : {}),
+    ...(input.protrusionEdges?.length
+      ? { protrusionEdges: input.protrusionEdges }
+      : {}),
+    ...(input.preferDiagonal ? { preferDiagonal: true } : {}),
     // 見せ場は裁ち切りを希望する。商業誌では大ゴマを裁ち切りで抜くのが普通で、
     // splash だけを bleed 希望にしていると large のページが常に枠付きグリッドになる。
     // soft cost なので、収容や面積が破綻する場合は従来どおり枠付きが選ばれる。
@@ -163,6 +174,7 @@ export type LayoutReason =
   | { code: "capacity-tight"; panelIndex: number }
   | { code: "avoids-previous-layout" }
   | { code: "bleed-preferred" }
+  | { code: "diagonal-preferred" }
   | { code: "default-order" };
 
 export interface RankedLayout {
@@ -293,7 +305,7 @@ function rankOne(
     }
   });
 
-  // soft: 裁ち切り希望。
+  // soft: 裁ち切り希望＋ぶち抜き予定辺のページ内余白確保。
   let roleCost = 0;
   const wantsBleed = demands.some(
     (demand) => demand.preferredPresentation === "bleed",
@@ -302,6 +314,25 @@ function rankOne(
     if (features.hasBleed) reasons.push({ code: "bleed-preferred" });
     else roleCost += 2;
   }
+  const wantsDiagonal = demands.some(
+    (demand) => demand.preferDiagonal === true,
+  );
+  if (wantsDiagonal) {
+    if (features.hasDiagonal) reasons.push({ code: "diagonal-preferred" });
+    else roleCost += 2.2;
+  } else if (features.hasDiagonal) {
+    // 通常(中立)ビートでは直交レイアウトを既定首位に保ちつつ、反復ペナルティ(2.5)や多様候補枠で斜め案が自然に出るようにする
+    roleCost += 1.1;
+  }
+  demands.forEach((demand, index) => {
+    const slot = features.slots[index];
+    if (!slot || !demand.protrusionEdges?.length) return;
+    for (const edge of demand.protrusionEdges) {
+      if (slot.edgeClearances[edge] < 0.1) {
+        roleCost += 5;
+      }
+    }
+  });
 
   // soft: 直近ページとの反復。直前ページとの一致が最も重く、遡るほど軽くなる。
   // 1.5 では面積コストの差(0.4程度)を覆せず、同構造のページが続くと同じレイアウトが並び続けた。
@@ -378,6 +409,7 @@ export function feasibleLayouts(
 function looksSimilar(a: LayoutFeatures, b: LayoutFeatures): boolean {
   if (a.emphasizedSlotIndex !== b.emphasizedSlotIndex) return false;
   if (a.hasBleed !== b.hasBleed) return false;
+  if (a.hasDiagonal !== b.hasDiagonal) return false;
   const l1 = a.slots.reduce(
     (sum, slot, index) =>
       sum + Math.abs(slot.areaFraction - (b.slots[index]?.areaFraction ?? 0)),

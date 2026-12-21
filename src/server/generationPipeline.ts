@@ -90,6 +90,40 @@ export interface CompiledPanelGenerationPlan {
   mustNotChange: Array<{ label: string; repairTargetNoun: string }>;
 }
 
+/**
+ * `appearancePrompt` に `; variant_id: ...` または `; variant_id wears ...` 形式で複数衣装が併記されている場合、
+ * 共通ベース特徴と対象 `variantId` の記述のみを抽出し、他バリアントの衣装混在を防ぐ。
+ */
+export function resolveCastAppearanceForVariant(
+  appearancePrompt: string,
+  variantId?: string | null,
+): string {
+  const trimmed = appearancePrompt.trim();
+  if (!trimmed) return "";
+  const active = (variantId ?? "base").trim().toLowerCase();
+  const segments = trimmed
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length <= 1) return trimmed;
+
+  const variantClauseRe = /^([a-zA-Z0-9_-]+)\s*(?::|\bwears\b)\s*(.+)$/i;
+  const kept: string[] = [];
+  for (const seg of segments) {
+    const m = seg.match(variantClauseRe);
+    if (!m) {
+      kept.push(seg);
+      continue;
+    }
+    const key = m[1]!.toLowerCase();
+    const rest = m[2]!.trim();
+    if (key === active) {
+      kept.push(rest);
+    }
+  }
+  return kept.length > 0 ? kept.join("; ") : trimmed;
+}
+
 /** プロジェクト内のアクティブな `ReferenceSlot` とそのアクティブ `Revision` 一覧を集める。 */
 export function listActiveReferenceAssets(
   store: MangaStore,
@@ -169,13 +203,22 @@ export function compilePanelGenerationPlan(
     throw new CastTierGateError(gate.issues, projectId);
   }
 
-  // 2. ADR-006 Deterministic max-10 reference compiler
+  // 2. ADR-006 Deterministic max-10 reference compiler (per-panel prop scoping via activePropIds / heldPropId)
+  const heldPropIds = panel.subjects
+    .map((s) => s.heldPropId)
+    .filter((id): id is string => Boolean(id));
+  const scopedPropIds =
+    panel.activePropIds !== undefined || heldPropIds.length > 0
+      ? Array.from(new Set([...(panel.activePropIds ?? []), ...heldPropIds]))
+      : undefined;
+
   const references = compileStorySectionReferences({
     section,
     pawns: panel.subjects,
     castById,
     backgroundMode: panel.backgroundMode,
     ...(panel.viewTag ? { viewTag: panel.viewTag } : {}),
+    ...(scopedPropIds !== undefined ? { activePropIds: scopedPropIds } : {}),
     availableReferences,
   });
 
@@ -193,13 +236,18 @@ export function compilePanelGenerationPlan(
   }
 
   // 4. Deterministic spatial prompt & mustNotChange invariants
-  const promptParts: string[] = ["manga panel illustration, clean lineart"];
+  const promptParts: string[] = [
+    "Japanese seinen sci-fi manga panel illustration, crisp ink lineart, dramatic framing",
+  ];
   if (section.locationTag) promptParts.push(`location: ${section.locationTag}`);
-  if (section.timeOfDayTag) promptParts.push(`time: ${section.timeOfDayTag}`);
+  if (section.timeOfDayTag)
+    promptParts.push(`lighting/time: ${section.timeOfDayTag}`);
   if (panel.shotScale) promptParts.push(`shot: ${panel.shotScale}`);
-  if (panel.viewTag) promptParts.push(`view: ${panel.viewTag}`);
+  if (panel.viewTag) promptParts.push(`scene action: ${panel.viewTag}`);
   if (panel.backgroundMode === "effect") {
-    promptParts.push("dramatic speedline / emotion effect background, no room");
+    promptParts.push(
+      "dramatic speedline and emotion effect background, no room",
+    );
   } else if (panel.backgroundMode === "blank") {
     promptParts.push("clean minimal white background");
   }
@@ -207,17 +255,95 @@ export function compilePanelGenerationPlan(
   const mustNotChange: Array<{ label: string; repairTargetNoun: string }> = [];
   for (const pawn of panel.subjects) {
     const cast = castById.get(pawn.castId);
-    const desc = cast ? `${cast.name} (${cast.appearancePrompt})` : pawn.castId;
+    const activeVariant =
+      pawn.variantId || section.castVariants[pawn.castId] || "base";
+    const resolvedAppearance = cast?.appearancePrompt?.trim()
+      ? resolveCastAppearanceForVariant(cast.appearancePrompt, activeVariant)
+      : "";
+    const desc = resolvedAppearance
+      ? `${pawn.castId} (${resolvedAppearance})`
+      : cast
+        ? `${cast.name} (${cast.appearancePrompt})`
+        : pawn.castId;
     const elev = pawn.cameraElevation ? `, camera=${pawn.cameraElevation}` : "";
     const pose = pawn.poseNote ? `, pose: ${pawn.poseNote}` : "";
-    promptParts.push(`subject ${desc}, facing ${pawn.facing}${pose}${elev}`);
-    if (cast?.appearancePrompt) {
+    const condition = [
+      section.castConditions?.[pawn.castId]?.trim(),
+      pawn.conditionNote?.trim(),
+    ]
+      .filter((s): s is string => Boolean(s))
+      .join(", ");
+    const condClause = condition ? `, condition: ${condition}` : "";
+    const heldClause = pawn.heldPropId ? `, holding ${pawn.heldPropId}` : "";
+    promptParts.push(
+      `subject ${desc}, facing ${pawn.facing}${pose}${condClause}${heldClause}${elev}`,
+    );
+    if (resolvedAppearance) {
       mustNotChange.push({
-        label: `${cast.name} signature appearance (${cast.appearancePrompt})`,
-        repairTargetNoun: "person",
+        label: `${cast!.name} signature appearance (${resolvedAppearance})`,
+        repairTargetNoun: /\b(mecha|robot|mech|drone|tower)\b/i.test(
+          resolvedAppearance,
+        )
+          ? "robot"
+          : "person",
+      });
+    }
+    if (condition) {
+      mustNotChange.push({
+        label: `${cast?.name ?? pawn.castId} persistent condition (${condition})`,
+        repairTargetNoun: "clothing",
       });
     }
   }
+
+  // 重要小道具の物理サイズ基準・単一性（増殖禁止）プロンプトと不変条件を注入
+  for (const ref of references) {
+    if (ref.category !== "prop") continue;
+    const spec =
+      (ref.tag ? section.propSpecs?.[ref.tag] : undefined) ??
+      section.propSpecs?.[ref.slotId];
+    const propName = spec?.name ?? ref.tag ?? ref.slotId;
+    const scalePart = spec?.scaleNote
+      ? ` (fixed scale: ${spec.scaleNote})`
+      : "";
+    const uniquePart =
+      spec?.unique !== false
+        ? ", single unique instance only — never duplicate or spawn multiple copies"
+        : "";
+    promptParts.push(`key prop ${propName}${scalePart}${uniquePart}`);
+    mustNotChange.push({
+      label: `key prop ${propName}${scalePart} consistent design and single instance`,
+      repairTargetNoun: "prop",
+    });
+  }
+
+  // 地上シーン・車両/立位ポーズでの宙浮き防止（無重力・跳躍・宇宙戦は除外）
+  if (panel.backgroundMode === "scene") {
+    const contextText = [
+      section.locationTag,
+      panel.viewTag ?? "",
+      ...panel.subjects.map((s) => s.poseNote ?? ""),
+    ].join(" ");
+    const isAirborneOrSpace =
+      /\b(jump|jumping|leap|leaping|orbit|orbital|zero-g|space|float|floating|fly|flying|mid-air|airborne)\b/i.test(
+        contextText,
+      );
+    const needsGrounding =
+      panel.shotScale === "wide" ||
+      panel.shotScale === "establishing" ||
+      /\b(bike|motorcycle|vehicle|car|mech|stand|standing|walk|walking|run|running|ride|riding)\b/i.test(
+        contextText,
+      );
+    if (needsGrounding && !isAirborneOrSpace) {
+      promptParts.push(
+        "grounded contact with floor/road surface and coherent perspective shadow, never floating in mid-air",
+      );
+    }
+  }
+
+  promptParts.push(
+    "Absolutely no text, no speech bubbles, no letters, no words, no numbers, no watermark, pure manga artwork only",
+  );
 
   return {
     project,

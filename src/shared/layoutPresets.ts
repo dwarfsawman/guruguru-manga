@@ -21,6 +21,7 @@ import {
   type PanelShape,
 } from "./pageLayout";
 import { orderPanelsByReadingDirection } from "./dialogueAutoLayout";
+import { splitPanelByLine } from "./panelShapeEdit";
 import { polygonArea } from "./polygon";
 
 /** 内蔵テンプレの1件。id は `builtin:<slug>` で衝突を避ける。 */
@@ -808,6 +809,308 @@ function sixVerticalHeroRightPanels(): LayoutPanel[] {
   ];
 }
 
+// --- 斜め・非対称・インサート自由コマ割りプリセット群（2〜6コマ） ---
+
+function polyPanel(
+  id: string,
+  order: number,
+  points: readonly [number, number][],
+): LayoutPanel {
+  return {
+    id,
+    order,
+    shape: {
+      type: "polygon",
+      points: points.map(([x, y]) => [round(x), round(y)]),
+    },
+    frame: { ...DEFAULT_PANEL_FRAME },
+  };
+}
+
+function mustSplitPoly(
+  points: readonly [number, number][],
+  p1: readonly [number, number],
+  p2: readonly [number, number],
+  gutter = GUTTER,
+): { a: [number, number][]; b: [number, number][] } {
+  const res = splitPanelByLine(points, p1, p2, gutter);
+  if (!res) {
+    throw new Error("Builtin diagonal preset split failed");
+  }
+  return res;
+}
+
+function framedCanvasPoly(): [number, number][] {
+  const left = MARGIN;
+  const right = 1 - MARGIN;
+  const bottom = PAGE_HEIGHT - MARGIN;
+  return [
+    [left, MARGIN],
+    [right, MARGIN],
+    [right, bottom],
+    [left, bottom],
+  ];
+}
+
+function topBleedCanvasPoly(): [number, number][] {
+  return [
+    [-BLEED, -BLEED],
+    [1 + BLEED, -BLEED],
+    [1 + BLEED, PAGE_HEIGHT - MARGIN],
+    [-BLEED, PAGE_HEIGHT - MARGIN],
+  ];
+}
+
+/** 2コマ(斜め激突分割): 対立・急展開用のダイナミックな斜め2分割。 */
+function twoDiagonalClashPanels(): LayoutPanel[] {
+  const { a: upper, b: lower } = mustSplitPoly(
+    framedCanvasPoly(),
+    [0, 0.76],
+    [1, 0.62],
+  );
+  // splitPanelByLine の法線向きに依存せず、重心 y が小さい方を上段(#1)とする
+  const avgY = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  const [topPts, botPts] =
+    avgY(upper) <= avgY(lower) ? [upper, lower] : [lower, upper];
+  return [
+    polyPanel("clash-top", 1, topPts),
+    polyPanel("clash-bottom", 2, botPts),
+  ];
+}
+
+/** 3コマ(上段裁ち切り斜め大ゴマ+下段斜め2コマ): クライマックス＋切り返し反応。 */
+function threeBleedDiagonalHeroPanels(): LayoutPanel[] {
+  const avgY = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  const avgX = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[0], 0) / pts.length;
+  const splitHero = mustSplitPoly(topBleedCanvasPoly(), [0, 0.88], [1, 0.77]);
+  const heroPts =
+    avgY(splitHero.a) <= avgY(splitHero.b) ? splitHero.a : splitHero.b;
+
+  // 下段は通常外周マージン内に収めて斜め2分割
+  const framedLowerSplit = mustSplitPoly(
+    framedCanvasPoly(),
+    [0, 0.88],
+    [1, 0.77],
+  );
+  const lowerStrip =
+    avgY(framedLowerSplit.a) > avgY(framedLowerSplit.b)
+      ? framedLowerSplit.a
+      : framedLowerSplit.b;
+  const lowerSplit = mustSplitPoly(
+    lowerStrip,
+    [0.54, 0.74],
+    [0.44, PAGE_HEIGHT],
+  );
+  const [rightPts, leftPts] =
+    avgX(lowerSplit.a) >= avgX(lowerSplit.b)
+      ? [lowerSplit.a, lowerSplit.b]
+      : [lowerSplit.b, lowerSplit.a];
+
+  return [
+    polyPanel("hero-bleed-diag", 1, heroPts),
+    polyPanel("react-right", 2, rightPts),
+    polyPanel("react-left", 3, leftPts),
+  ];
+}
+
+/** 3コマ(斜めスリット・インサート挟み): 上段導入＋目元/手元アップ用の鋭角細帯＋下段大ゴマ。 */
+function threeSlitInsertPanels(): LayoutPanel[] {
+  const avgY = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  const s1 = mustSplitPoly(framedCanvasPoly(), [0, 0.43], [1, 0.37]);
+  const [topPts, rest1] =
+    avgY(s1.a) <= avgY(s1.b) ? [s1.a, s1.b] : [s1.b, s1.a];
+  const s2 = mustSplitPoly(rest1, [0, 0.67], [1, 0.75]);
+  const [slitPts, payoffPts] =
+    avgY(s2.a) <= avgY(s2.b) ? [s2.a, s2.b] : [s2.b, s2.a];
+  return [
+    polyPanel("setup", 1, topPts),
+    polyPanel("slit-insert", 2, slitPts),
+    polyPanel("payoff", 3, payoffPts),
+  ];
+}
+
+/** 4コマ(斜めガター連続アクション): 上段斜め2分割＋中段鋭角カット＋下段ワイド決めゴマ。 */
+function fourDiagonalActionPanels(): LayoutPanel[] {
+  const avgY = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  const avgX = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[0], 0) / pts.length;
+  const s1 = mustSplitPoly(framedCanvasPoly(), [0, 0.44], [1, 0.38]);
+  const [topBand, rest1] =
+    avgY(s1.a) <= avgY(s1.b) ? [s1.a, s1.b] : [s1.b, s1.a];
+  const topCol = mustSplitPoly(topBand, [0.56, 0], [0.46, 0.5]);
+  const [topRight, topLeft] =
+    avgX(topCol.a) >= avgX(topCol.b)
+      ? [topCol.a, topCol.b]
+      : [topCol.b, topCol.a];
+  const s2 = mustSplitPoly(rest1, [0, 0.78], [1, 0.85]);
+  const [midPts, botPts] =
+    avgY(s2.a) <= avgY(s2.b) ? [s2.a, s2.b] : [s2.b, s2.a];
+  return [
+    polyPanel("clash-right", 1, topRight),
+    polyPanel("clash-left", 2, topLeft),
+    polyPanel("slash-mid", 3, midPts),
+    polyPanel("payoff", 4, botPts),
+  ];
+}
+
+/** 4コマ(上段裁ち切り斜め大ゴマ+下段非対称3コマ): 戦闘ピークからの連続反応。 */
+function fourBleedDiagonalClimaxPanels(): LayoutPanel[] {
+  const avgY = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  const avgX = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[0], 0) / pts.length;
+  const sHero = mustSplitPoly(topBleedCanvasPoly(), [0, 0.72], [1, 0.64]);
+  const heroPts = avgY(sHero.a) <= avgY(sHero.b) ? sHero.a : sHero.b;
+
+  const sLower = mustSplitPoly(framedCanvasPoly(), [0, 0.72], [1, 0.64]);
+  const lowerArea = avgY(sLower.a) > avgY(sLower.b) ? sLower.a : sLower.b;
+  const sMidBot = mustSplitPoly(lowerArea, [0, 1.04], [1, 1.09]);
+  const [midBand, botPts] =
+    avgY(sMidBot.a) <= avgY(sMidBot.b)
+      ? [sMidBot.a, sMidBot.b]
+      : [sMidBot.b, sMidBot.a];
+  const midCols = mustSplitPoly(midBand, [0.48, 0.6], [0.56, 1.15]);
+  const [midRight, midLeft] =
+    avgX(midCols.a) >= avgX(midCols.b)
+      ? [midCols.a, midCols.b]
+      : [midCols.b, midCols.a];
+  return [
+    polyPanel("hero-bleed-diag", 1, heroPts),
+    polyPanel("mid-right", 2, midRight),
+    polyPanel("mid-left", 3, midLeft),
+    polyPanel("closer", 4, botPts),
+  ];
+}
+
+/** 4コマ(目元・手元インサート小ゴマ+下段大ゴマ): 引き・パーツアップ・間・決めの緩急4コマ。 */
+function fourInsertFocusPanels(): LayoutPanel[] {
+  const avgY = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  const avgX = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[0], 0) / pts.length;
+  const s1 = mustSplitPoly(framedCanvasPoly(), [0, 0.45], [1, 0.42]);
+  const [topBand, rest1] =
+    avgY(s1.a) <= avgY(s1.b) ? [s1.a, s1.b] : [s1.b, s1.a];
+  // 上段を右広め・左スリム(目元/手元インサート)に斜め分割
+  const topCols = mustSplitPoly(topBand, [0.39, 0], [0.34, 0.5]);
+  const [topRight, topInsert] =
+    avgX(topCols.a) >= avgX(topCols.b)
+      ? [topCols.a, topCols.b]
+      : [topCols.b, topCols.a];
+  const s2 = mustSplitPoly(rest1, [0, 0.72], [1, 0.78]);
+  const [bridgePts, payoffPts] =
+    avgY(s2.a) <= avgY(s2.b) ? [s2.a, s2.b] : [s2.b, s2.a];
+  return [
+    polyPanel("setup-right", 1, topRight),
+    polyPanel("focus-insert", 2, topInsert),
+    polyPanel("bridge", 3, bridgePts),
+    polyPanel("payoff", 4, payoffPts),
+  ];
+}
+
+/** 5コマ(斜めスピード連撃+下段決め): 4連の斜め応酬から下段ワイド決着へ繋ぐ5コマ。 */
+function fiveDiagonalRushPanels(): LayoutPanel[] {
+  const avgY = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  const avgX = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[0], 0) / pts.length;
+  const s1 = mustSplitPoly(framedCanvasPoly(), [0, 0.43], [1, 0.37]);
+  const [row1, rest1] = avgY(s1.a) <= avgY(s1.b) ? [s1.a, s1.b] : [s1.b, s1.a];
+  const r1Cols = mustSplitPoly(row1, [0.54, 0], [0.46, 0.5]);
+  const [r1Right, r1Left] =
+    avgX(r1Cols.a) >= avgX(r1Cols.b)
+      ? [r1Cols.a, r1Cols.b]
+      : [r1Cols.b, r1Cols.a];
+
+  const s2 = mustSplitPoly(rest1, [0, 0.81], [1, 0.87]);
+  const [row2, payoffPts] =
+    avgY(s2.a) <= avgY(s2.b) ? [s2.a, s2.b] : [s2.b, s2.a];
+  const r2Cols = mustSplitPoly(row2, [0.44, 0.35], [0.54, 0.9]);
+  const [r2Right, r2Left] =
+    avgX(r2Cols.a) >= avgX(r2Cols.b)
+      ? [r2Cols.a, r2Cols.b]
+      : [r2Cols.b, r2Cols.a];
+
+  return [
+    polyPanel("rush-1", 1, r1Right),
+    polyPanel("rush-2", 2, r1Left),
+    polyPanel("rush-3", 3, r2Right),
+    polyPanel("rush-4", 4, r2Left),
+    polyPanel("payoff", 5, payoffPts),
+  ];
+}
+
+/** 5コマ(非対称斜め大ゴマ+インサート緩急): 上段斜め大ゴマ＋中段スリット＋下段2コマ。 */
+function fiveAsymmetricInsertPanels(): LayoutPanel[] {
+  const avgY = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  const avgX = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[0], 0) / pts.length;
+  const s1 = mustSplitPoly(framedCanvasPoly(), [0, 0.56], [1, 0.49]);
+  const [heroPts, rest1] =
+    avgY(s1.a) <= avgY(s1.b) ? [s1.a, s1.b] : [s1.b, s1.a];
+  const s2 = mustSplitPoly(rest1, [0, 0.88], [1, 0.94]);
+  const [midBand, botBand] =
+    avgY(s2.a) <= avgY(s2.b) ? [s2.a, s2.b] : [s2.b, s2.a];
+  const midCols = mustSplitPoly(midBand, [0.38, 0.48], [0.33, 0.96]);
+  const [midRight, midInsert] =
+    avgX(midCols.a) >= avgX(midCols.b)
+      ? [midCols.a, midCols.b]
+      : [midCols.b, midCols.a];
+  const botCols = mustSplitPoly(botBand, [0.58, 0.85], [0.5, PAGE_HEIGHT]);
+  const [botRight, botLeft] =
+    avgX(botCols.a) >= avgX(botCols.b)
+      ? [botCols.a, botCols.b]
+      : [botCols.b, botCols.a];
+
+  return [
+    polyPanel("hero-top-diag", 1, heroPts),
+    polyPanel("mid-right", 2, midRight),
+    polyPanel("mid-insert", 3, midInsert),
+    polyPanel("bot-right", 4, botRight),
+    polyPanel("bot-left", 5, botLeft),
+  ];
+}
+
+/** 6コマ(斜め交差連撃): 緩急ある斜め3段×非対称2列のアクション6コマ。 */
+function sixDiagonalBarragePanels(): LayoutPanel[] {
+  const avgY = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  const avgX = (pts: [number, number][]) =>
+    pts.reduce((s, p) => s + p[0], 0) / pts.length;
+  const s1 = mustSplitPoly(framedCanvasPoly(), [0, 0.44], [1, 0.38]);
+  const [row1, rest1] = avgY(s1.a) <= avgY(s1.b) ? [s1.a, s1.b] : [s1.b, s1.a];
+  const s2 = mustSplitPoly(rest1, [0, 0.84], [1, 0.9]);
+  const [row2, row3] = avgY(s2.a) <= avgY(s2.b) ? [s2.a, s2.b] : [s2.b, s2.a];
+
+  const splitRow = (
+    row: [number, number][],
+    topX: number,
+    botX: number,
+  ): [[number, number][], [number, number][]] => {
+    const res = mustSplitPoly(row, [topX, 0], [botX, PAGE_HEIGHT]);
+    return avgX(res.a) >= avgX(res.b) ? [res.a, res.b] : [res.b, res.a];
+  };
+
+  const [r1R, r1L] = splitRow(row1, 0.56, 0.5);
+  const [r2R, r2L] = splitRow(row2, 0.42, 0.48);
+  const [r3R, r3L] = splitRow(row3, 0.6, 0.54);
+
+  return [
+    polyPanel("barrage-1", 1, r1R),
+    polyPanel("barrage-2", 2, r1L),
+    polyPanel("barrage-3", 3, r2R),
+    polyPanel("barrage-4", 4, r2L),
+    polyPanel("barrage-5", 5, r3R),
+    polyPanel("barrage-6", 6, r3L),
+  ];
+}
+
 /** 内蔵テンプレ一覧(表示順)。 */
 export const LAYOUT_PRESETS: BuiltinLayoutTemplate[] = [
   preset("cover", "表紙(タイトル+大ゴマ)", coverPanels()),
@@ -884,6 +1187,48 @@ export const LAYOUT_PRESETS: BuiltinLayoutTemplate[] = [
     "6コマ(右縦大ゴマ)",
     sixVerticalHeroRightPanels(),
   ),
+  // 斜め・非対称・インサート自由コマ割りプリセット群（2〜6コマ）
+  preset("two-diagonal-clash", "2コマ(斜め激突分割)", twoDiagonalClashPanels()),
+  preset(
+    "three-bleed-diagonal-hero",
+    "3コマ(上段裁ち切り斜め大ゴマ)",
+    threeBleedDiagonalHeroPanels(),
+  ),
+  preset(
+    "three-slit-insert",
+    "3コマ(斜めスリット・インサート)",
+    threeSlitInsertPanels(),
+  ),
+  preset(
+    "four-diagonal-action",
+    "4コマ(斜めガター連続アクション)",
+    fourDiagonalActionPanels(),
+  ),
+  preset(
+    "four-bleed-diagonal-climax",
+    "4コマ(上段裁ち切り斜め大ゴマ+3コマ)",
+    fourBleedDiagonalClimaxPanels(),
+  ),
+  preset(
+    "four-insert-focus",
+    "4コマ(インサート小ゴマ+下段大ゴマ)",
+    fourInsertFocusPanels(),
+  ),
+  preset(
+    "five-diagonal-rush",
+    "5コマ(斜めスピード連撃+下段決め)",
+    fiveDiagonalRushPanels(),
+  ),
+  preset(
+    "five-asymmetric-insert",
+    "5コマ(非対称斜め大ゴマ+インサート)",
+    fiveAsymmetricInsertPanels(),
+  ),
+  preset(
+    "six-diagonal-barrage",
+    "6コマ(斜め交差連撃)",
+    sixDiagonalBarragePanels(),
+  ),
 ];
 
 /**
@@ -899,6 +1244,7 @@ const SCRIPT_MANGA_LAYOUTS_BY_PANEL_COUNT: Readonly<
     "builtin:two-horizontal",
     "builtin:two-vertical",
     "builtin:two-bleed-hero-top",
+    "builtin:two-diagonal-clash",
   ],
   3: [
     "builtin:three-horizontal",
@@ -909,6 +1255,8 @@ const SCRIPT_MANGA_LAYOUTS_BY_PANEL_COUNT: Readonly<
     "builtin:three-bleed-vertical",
     "builtin:three-diagonal",
     "builtin:three-figure-left",
+    "builtin:three-bleed-diagonal-hero",
+    "builtin:three-slit-insert",
   ],
   4: [
     "builtin:four-grid",
@@ -918,6 +1266,9 @@ const SCRIPT_MANGA_LAYOUTS_BY_PANEL_COUNT: Readonly<
     "builtin:four-hero-top",
     "builtin:four-vertical-hero-left",
     "builtin:four-bleed-hero-top",
+    "builtin:four-diagonal-action",
+    "builtin:four-bleed-diagonal-climax",
+    "builtin:four-insert-focus",
   ],
   5: [
     "builtin:five-panel",
@@ -926,6 +1277,8 @@ const SCRIPT_MANGA_LAYOUTS_BY_PANEL_COUNT: Readonly<
     "builtin:five-side-hero-right",
     "builtin:five-dense-top",
     "builtin:five-bleed-hero-top",
+    "builtin:five-diagonal-rush",
+    "builtin:five-asymmetric-insert",
   ],
   6: [
     "builtin:six-panel",
@@ -933,6 +1286,7 @@ const SCRIPT_MANGA_LAYOUTS_BY_PANEL_COUNT: Readonly<
     "builtin:six-hero-top",
     "builtin:six-hero-bottom",
     "builtin:six-vertical-hero-right",
+    "builtin:six-diagonal-barrage",
   ],
 };
 
@@ -1063,6 +1417,24 @@ const SCRIPT_MANGA_LAYOUT_DESCRIPTIONS: Readonly<Record<string, string>> = {
     "two setup panels, three quick middle panels, then a wide payoff panel across the bottom",
   "builtin:six-vertical-hero-right":
     "full-height hero panel on the right, five stacked reaction slats on the left",
+  "builtin:two-diagonal-clash":
+    "two dramatic panels split by a steep slanted gutter (clash, sudden turn, tension)",
+  "builtin:three-bleed-diagonal-hero":
+    "top borderless bleed hero sliced diagonally at the bottom, over two slanted reaction panels",
+  "builtin:three-slit-insert":
+    "setup panel, sharp narrow diagonal middle slit for eye/hand closeup insert, and wide payoff below",
+  "builtin:four-diagonal-action":
+    "two slanted upper clash panels, angled middle slash strip, and a wide dynamic payoff panel below",
+  "builtin:four-bleed-diagonal-climax":
+    "top borderless diagonal bleed climax over two asymmetric angled middle panels and a slanted closer",
+  "builtin:four-insert-focus":
+    "wide top-right setup paired with a narrow detail-insert closeup slot, angled bridge, and wide payoff",
+  "builtin:five-diagonal-rush":
+    "four opposing slanted high-speed exchange panels building into a wide diagonal bottom payoff",
+  "builtin:five-asymmetric-insert":
+    "slanted top hero panel, asymmetric middle pair with a narrow detail insert slot, and two slanted closers",
+  "builtin:six-diagonal-barrage":
+    "six dynamic non-orthogonal panels across three slanted action tiers with varied widths",
 };
 
 // --- 面積プロファイルとレイアウト事前選択(ネームv4 D1) ---

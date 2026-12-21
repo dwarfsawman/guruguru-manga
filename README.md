@@ -1,4 +1,4 @@
-# guruguru-manga
+t# guruguru-manga
 
 エージェント主導の漫画ネーム・作画生成と、**PhotoCraft / 標準PSD互換ツール**での最終仕上げに特化した **Bun 1.5 純正** 漫画制作基盤です。
 

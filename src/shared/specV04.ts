@@ -22,6 +22,7 @@ import {
   type PanelFrame,
   type PanelShape,
 } from "./pageLayout";
+import { SFX_HALO_STYLES, SFX_ORIENTATIONS, SFX_STYLES } from "./sfxStyle";
 import { polygonArea } from "./polygon";
 
 export const SPEC_V04_SCHEMA_VERSION = "0.4.0" as const;
@@ -105,6 +106,10 @@ export const StagePawnV04Schema = z.object({
   cameraElevation: z.enum(CAMERA_ELEVATIONS).optional(),
   /** ADR-008 部分ぶち抜き時に枠外拡張領域への突出を許可するか。 */
   allowBreakout: z.boolean().default(false),
+  /** このポーンが所持・搭乗している小道具の ReferenceSlot.id または tag。 */
+  heldPropId: z.string().min(1).optional(),
+  /** コマ固有のダメージ・衣装状態メモ（例: "torn left sleeve, bruised shoulder"）。 */
+  conditionNote: z.string().max(200).optional(),
   zOrder: z.number().int().default(0),
 });
 export type StagePawnV04 = z.infer<typeof StagePawnV04Schema>;
@@ -117,6 +122,8 @@ export const FeedbackPinV04Schema = z.object({
   id: z.string().min(1),
   /** ページ座標系でのピン座標 [x, y]。 */
   position: PointPairSchema,
+  /** 任意の注釈矩形領域 [x1, y1, x2, y2]（ページ座標系、ドラッグ範囲注釈用）。 */
+  region: BoundsTupleSchema.optional(),
   pawnId: z.string().min(1).nullable().optional(),
   targetNoun: z.string().min(1).optional(),
   instruction: z.string().min(1),
@@ -160,6 +167,8 @@ export const SpecPanelV04Schema = z.object({
   shotScale: z.enum(["closeup", "medium", "wide", "establishing"]).optional(),
   /** 生成済みフル原画に対する非破壊トリミング領域（ADR-004 / ADR-008）。 */
   crop: PanelCropV04Schema.optional(),
+  /** このコマで実際に描画する小道具 ReferenceSlot.id または tag（空配列で小道具を明示除外）。 */
+  activePropIds: z.array(z.string().min(1)).max(4).optional(),
   subjects: z.array(StagePawnV04Schema).default([]),
   feedbackPins: z.array(FeedbackPinV04Schema).default([]),
   protrusion: ProtrusionSpecV04Schema.nullable().optional(),
@@ -196,6 +205,7 @@ export const SpecBalloonV04Schema = z.object({
     .nullable()
     .default(null),
   speakerCastId: z.string().min(1).nullable().optional(),
+  speakerLabel: z.string().min(1).nullable().optional(),
   dialogueLineId: z.string().min(1).nullable().optional(),
   text: z.string(),
   writingMode: z.enum(["vertical-rl", "horizontal-tb"]).default("vertical-rl"),
@@ -227,6 +237,9 @@ export const SpecSfxV04Schema = z.object({
   rotation: FiniteNumber.default(0),
   stage: z.enum(["draft", "clean"]).default("draft"),
   fontId: z.string().min(1).default("default"),
+  sfxStyle: z.enum(SFX_STYLES).default("auto"),
+  sfxOrientation: z.enum(SFX_ORIENTATIONS).default("auto"),
+  haloStyle: z.enum(SFX_HALO_STYLES).default("auto"),
   color: z
     .string()
     .regex(/^#[0-9a-fA-F]{6}$/)
@@ -235,7 +248,7 @@ export const SpecSfxV04Schema = z.object({
     .string()
     .regex(/^#[0-9a-fA-F]{6}$/)
     .default("#ffffff"),
-  haloWidth: FiniteNumber.min(0).max(0.1).default(0.008),
+  haloWidth: FiniteNumber.min(0).max(0.1).default(0.0055),
   renderedAssetPath: z.string().min(1).nullable().optional(),
 });
 export type SpecSfxV04 = z.infer<typeof SpecSfxV04Schema>;
@@ -615,7 +628,15 @@ export interface SpecPreflightDiagnostic {
     | "degenerate-panel-area"
     | "closeup-crowding"
     | "balloon-unplaced"
-    | "balloon-layout-warning";
+    | "balloon-layout-warning"
+    | "balloon-sfx-overlap"
+    | "balloon-face-overlap"
+    | "sfx-subject-nudged"
+    | "sfx-overcrowding"
+    | "mixed-system-writing-mode"
+    | "protrusion-shallow-neighbor-overlap"
+    | "monotonous-page-staging"
+    | "closeup-fullbody-mismatch";
   severity: "error" | "warning";
   panelId: string;
   balloonId?: string;
@@ -671,6 +692,136 @@ export function validateSpecV04Preflight(
           shotScale: panel.shotScale,
           subjectCount: panel.subjects.length,
           maxSubjectsForAgent: 1,
+        },
+      });
+    }
+
+    // クローズアップ指定なのに全身細長ポーンがそのまま置かれ crop も無い構図ミスマッチ警告
+    if (
+      panel.shotScale === "closeup" &&
+      !panel.crop &&
+      panel.subjects.length === 1
+    ) {
+      const [, by1, , by2] = panelBounds(panel.shape);
+      const panelH = Math.max(1e-4, by2 - by1);
+      const pawn = panel.subjects[0]!;
+      const pw = Math.max(1e-4, pawn.bbox[2] - pawn.bbox[0]);
+      const ph = Math.max(1e-4, pawn.bbox[3] - pawn.bbox[1]);
+      if (ph > panelH * 0.72 && pw / ph < 0.45) {
+        diagnostics.push({
+          code: "closeup-fullbody-mismatch",
+          severity: "warning",
+          panelId: panel.id,
+          message: `Closeup panel "${panel.id}" has a tall full-body pawn aspect (${(pw / ph).toFixed(2)}) covering ${Math.round((ph / panelH) * 100)}% of panel height without crop`,
+          hint: "Frame a head/eyes/hand closeup by widening the pawn bbox inside the panel or setting a non-destructive --crop via update-panel.",
+          details: {
+            pawnAspect: Number((pw / ph).toFixed(3)),
+            heightRatio: Number((ph / panelH).toFixed(3)),
+          },
+        });
+      }
+    }
+
+    // 部分ぶち抜きオーバースキャンが隣接コマへ中途半端に浅く侵入していないか検査
+    if (panel.protrusion) {
+      const [gx0, gy0, gx1, gy1] = panelGenerationBounds(panel);
+      for (const other of spec.panels) {
+        if (other.id === panel.id) continue;
+        const [ox0, oy0, ox1, oy1] = panelBounds(other.shape);
+        const ovW = Math.max(0, Math.min(gx1, ox1) - Math.max(gx0, ox0));
+        const ovH = Math.max(0, Math.min(gy1, oy1) - Math.max(gy0, oy0));
+        const depth = Math.min(ovW, ovH);
+        if (depth > 0.002 && depth < 0.045) {
+          diagnostics.push({
+            code: "protrusion-shallow-neighbor-overlap",
+            severity: "warning",
+            panelId: panel.id,
+            message: `Protrusion overscan of "${panel.id}" overlaps neighbor "${other.id}" by only ${depth.toFixed(3)} (shallow sliver risk)`,
+            hint: "Keep overscan within the gutter (~0.015–0.025) or commit to a bold intentional overlap (>= 0.06). Rust export also auto-clips shallow neighbor micro-slivers.",
+            details: {
+              neighborPanelId: other.id,
+              overlapDepth: Number(depth.toFixed(4)),
+            },
+          });
+        }
+      }
+    }
+  }
+
+  // 擬音の過密配置警告（引き算の原則: 絵だけで音が伝わるコマの過剰な文字貼りを抑制）
+  if (spec.panels.length >= 2) {
+    const recommendedMaxSfx = Math.max(3, Math.ceil(spec.panels.length * 0.65));
+    if (spec.sfx.length > recommendedMaxSfx) {
+      diagnostics.push({
+        code: "sfx-overcrowding",
+        severity: "warning",
+        panelId: "",
+        message: `Page has ${spec.sfx.length} SFX across ${spec.panels.length} panels (recommended <= ${recommendedMaxSfx})`,
+        hint: "Drop redundant SFX where explosions, gunfire, or eye glints already read visually; keep SFX for moments that truly add acoustic contrast.",
+        details: {
+          sfxCount: spec.sfx.length,
+          panelCount: spec.panels.length,
+          recommendedMaxSfx,
+        },
+      });
+    }
+  }
+
+  // 同一コマ内の話者なしシステム/UI系ボックスの縦書き・横書き混在警告
+  const systemModesByPanel = new Map<string, Set<string>>();
+  for (const balloon of spec.balloons) {
+    if (
+      balloon.panelId &&
+      !balloon.speakerCastId &&
+      (balloon.shape === "roundRect" || balloon.shape === "caption")
+    ) {
+      const set = systemModesByPanel.get(balloon.panelId) ?? new Set<string>();
+      set.add(balloon.writingMode);
+      systemModesByPanel.set(balloon.panelId, set);
+    }
+  }
+  for (const [panelId, modes] of systemModesByPanel.entries()) {
+    if (modes.size >= 2) {
+      diagnostics.push({
+        code: "mixed-system-writing-mode",
+        severity: "warning",
+        panelId,
+        message: `Panel "${panelId}" mixes vertical-rl and horizontal-tb system/caption boxes`,
+        hint: "Unify writingMode across system/HUD/caption boxes within the same panel (typically horizontal-tb for HUD/system displays or vertical-rl for manga narration).",
+      });
+    }
+  }
+
+  // ページ全体のショット尺・カメラ角度の単調性警告
+  if (spec.panels.length >= 4) {
+    const definedScales = spec.panels
+      .map((p) => p.shotScale)
+      .filter((s): s is NonNullable<SpecPanelV04["shotScale"]> => Boolean(s));
+    const allSameScale =
+      definedScales.length === spec.panels.length &&
+      new Set(definedScales).size === 1;
+    const frontalEyePanels = spec.panels.filter(
+      (p) =>
+        p.subjects.length > 0 &&
+        p.subjects.every(
+          (s) =>
+            (s.facing === "S" || s.facing === "SE" || s.facing === "SW") &&
+            (s.cameraElevation === undefined || s.cameraElevation === "eye"),
+        ),
+    ).length;
+    if (allSameScale || frontalEyePanels >= 4) {
+      diagnostics.push({
+        code: "monotonous-page-staging",
+        severity: "warning",
+        panelId: "",
+        message: allSameScale
+          ? `All ${spec.panels.length} panels share the same shotScale ("${definedScales[0]}")`
+          : `${frontalEyePanels} of ${spec.panels.length} panels use eye-level frontal staging (S/SE/SW)`,
+        hint: "Mix wide/establishing cuts with closeup eye/hand inserts and vary facing (E/W/N) or cameraElevation (low/high) for cinematic pacing.",
+        details: {
+          allSameScale,
+          frontalEyePanels,
+          panelCount: spec.panels.length,
         },
       });
     }

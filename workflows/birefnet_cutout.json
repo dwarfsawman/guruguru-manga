@@ -2,7 +2,7 @@
   "1": {
     "class_type": "LoadBackgroundRemovalModel",
     "inputs": {
-      "bg_removal_name": "birefnet.safetensors"
+      "bg_removal_name": "birefnet_v2_dis5k_bf16.safetensors"
     }
   },
   "2": {
@@ -18,11 +18,17 @@
       "image": ["2", 0]
     }
   },
+  "31": {
+    "class_type": "InvertMask",
+    "inputs": {
+      "mask": ["3", 0]
+    }
+  },
   "4": {
     "class_type": "JoinImageWithAlpha",
     "inputs": {
       "image": ["2", 0],
-      "alpha": ["3", 0]
+      "alpha": ["31", 0]
     }
   },
   "5": {

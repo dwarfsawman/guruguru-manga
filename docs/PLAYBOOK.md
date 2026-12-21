@@ -31,9 +31,12 @@ flowchart LR
 2. **楽観ロック `expectedVersion` を追跡する**: ページ変更系コマンド（`update-panel`, `set-protrusion`, `upsert-pawn`, `upsert-sfx`, `auto-balloons` 等）は毎回 `--expected-version <v>` が必須。成功時のレスポンス `outcome.page.version` を次のコマンドへ引き継ぐ。`generate-panel` / `render-sfx` の直後は `get-page` で最新 `page.version` を再取得すると安全。
 3. **SPEC v0.4 座標系と相対ショートハンド**:
    - ページ幅を `1.0` とする等方座標系（B5 比率 `182:257` → 高さ `1.412088`、RTL 読み順）。
-   - 手計算のミスを防ぐため、ポーンは `--panel-bbox <rx1,ry1,rx2,ry2>`、SFX は `--panel-center <rx,ry>` の**コマ内相対座標（`0..1`）**を使う。
-   - **部分ぶち抜き（`protrusion`）**: `allowBreakout: true` を付けたポーンを許可辺（`allowedEdges`）の外へ少しはみ出させる（例: 上辺ぶち抜きなら `ry1 = -0.18`、右辺なら `rx2 = 1.08`）。これにより `overscanMargin` 帯へ人物・機体が突出し、`Panel_Frames` に非破壊白フチ抜き（`frameKnockoutHalo`）が生成される。
-4. **SFX を先に配置・レンダリングしてから `auto-balloons` を呼ぶ**: `auto-layout-balloons` はページ上に登録済みの全 SFX 領域を自動的に回避ゾーン（`avoidZones`）へ組み込むため、`upsert-sfx` → `render-sfx` → `auto-balloons` の順に実行すると「吹き出しが決め擬音を潰す」事故を防げる。
+   - 手計算のミスを防ぐため、ポーンは `--panel-bbox <rx1,ry1,rx2,ry2>`、SFX は `--panel-center <rx,ry>` の**コマ内相対座標（`0..1`）**を使う（SFX の `--size <w,h>` は**ページ幅正規化単位**、例: `0.24,0.10` で親コマ境界内へ自動クランプされる）。
+   - **部分ぶち抜き（`protrusion`）**: `match-layouts` 需要 JSON に対象コマの `"protrusionEdges": ["top"]` 等を指定し、ページ内側に十分な余白があるスロットを自動選択する。ガター内だけで留めるか（`margin: 0.015〜0.025`）、隣接コマへ大きく跨ぐ意図的演出（`margin >= 0.06`）のどちらかを選び、中途半端な浅い侵入（`< 0.045`、`protrusion-shallow-neighbor-overlap` 警告）は避ける（Rust 合成器も隣接コマへの微小な切れ端侵入は自動クリップする）。
+4. **SFX の引き算と配置順（SFX → `auto-balloons`）**:
+   - 爆発・銃撃・目の発光など絵だけで音が伝わるコマでは擬音を置かない「引き算」を心がける（1 ページあたりの目安は `max(3, ceil(panels * 0.65))` 以下、超過時は `sfx-overcrowding` 警告）。
+   - `upsert-sfx` は音の性質（`--style auto|impact|sharp|electronic|rumble|subtle`）・向き（`--orientation`）・背景輝度適応フチ（`--halo-style auto|solid|thin_invert|soft_glow|none`）に対応し、顔・頭部や全身ポーンの胴体中央軸（胸〜股間）と重なった場合は自動で余白へ退避（`sfx-subject-nudged` 警告）する。
+   - `upsert-sfx` → `render-sfx` → `auto-balloons` の順に実行すると、`auto-layout-balloons` が SFX・SAM3 顔コア・ポーン頭部コアをハード回避しつつ、過密コマではページ外余白へのわずかな張り出し（外縁オーバーハング）と同一コマ内の兄弟フォントサイズ自動均一化を行う。
 5. **エージェント向けプリフライト制約（HTTP 422）**:
    - `shotScale: "closeup"` のコマは**ポーン最大 1 体**まで（複数人なら `medium` / `wide` を使う）。
    - `generate-panel` 実行直前にのみ **Cast Tier Gate（ADR-006）** が発動する（ネーム・ポーン配置はシート未準備でも可能）。
@@ -58,6 +61,9 @@ flowchart LR
 | `balloonShape`     | `ellipse` \| `rounded` \| `cloud` \| `jagged` \| `thought` \| `compound` \| `spike` \| `roundRect` \| `caption`                                          | `auto-balloons` items                             |
 | `writingMode`      | `vertical-rl` \| `horizontal-tb`                                                                                                                         | `auto-balloons` items                             |
 | `sfxStage`         | `draft` \| `clean`                                                                                                                                       | `upsert-sfx` / `render-sfx --stage`               |
+| `sfxStyle`         | `auto` \| `impact` \| `sharp` \| `electronic` \| `rumble` \| `subtle`                                                                                    | `upsert-sfx --style`                              |
+| `sfxOrientation`   | `auto` \| `horizontal` \| `vertical`                                                                                                                     | `upsert-sfx --orientation`                        |
+| `sfxHaloStyle`     | `auto` \| `solid` \| `thin_invert` \| `soft_glow` \| `none`                                                                                              | `upsert-sfx --halo-style`                         |
 | `toneMode`         | `color` \| `grayscale` \| `halftone`                                                                                                                     | `export-png` / `export-psd` / `export-pdf --tone` |
 | `decisionModel`    | `gemini-decision-2` \| `jev-1.16.0`                                                                                                                      | `generate-panel` / `rescue-inpaint`               |
 
@@ -65,21 +71,27 @@ flowchart LR
 
 - **1 ページのコマ数**: 対応範囲 `1〜6` コマ、推奨 `3〜5` コマ。
 - **1 吹き出し文字数**: 推奨 `4〜28` 文字、`34` 文字以上で自動的に連結吹き出し（`compound`）化、1 ページ総文字数上限 `900` 文字。
-- **`fontSize`**: 既定 `0.022`、許容範囲 `0.012〜0.2`。未配置（`unplacedBalloonIds` 非空）時の段階縮小順は `0.0185` → `0.016` → `0.014` → `0.012`。
-- **背景アンカー既定キー**: `upsert-section --bg-anchors "establishing=<bgSlotId>"`（`default` ではなく `establishing`）。
+- **`fontSize`**: 既定 `0.022`、許容範囲 `0.012〜0.2`。未配置（`unplacedBalloonIds` 非空）時の段階縮小順は `0.0185` → `0.016` → `0.014` → `0.012`（3 吹き出し密集コマでは同一コマ内の兄弟吹き出しも `0.016` へ揃えると綺麗に収まる）。
+- **背景アンカー既定キー**: `upsert-section --bg-anchors "establishing=<bgSlotId>"`（`default` ではなく `establishing`）。`update-panel --view-tag` は背景アンカー視点キー（`establishing` / `reverse` 等）に使い、コマ内の具体アクションは `upsert-pawn --pose` に記述する。
+- **出力抑制 `--compact`**: `create-project` / `upsert-cast` / `upsert-section` / `get-page` 等では `--compact` を付けると長大な `fountainSource` や `diff` を省略した軽量 JSON が返る。
 
-### 0-2. 内蔵プリセット一覧（1〜6 コマ）と `figure` スロット規約
+### 0-2. 内蔵プリセット一覧（1〜6 コマ）・斜め/自由コマ割り・`figure` スロット規約
 
-各コマ数の最新プリセット幾何（`orderedPanels`・`areaProfile`・`emphasizedSlotOrder`・`figureSlotOrder`・`hasBleed`）は `bun run cli presets --panel-count <1..6>` または `bun run cli workflow --json`（`.layoutCatalog`）で確認できます。
+各コマ数の最新プリセット幾何（`orderedPanels`・`areaProfile`・`emphasizedSlotOrder`・`figureSlotOrder`・`hasBleed`・`hasDiagonal`）は `bun run cli presets --panel-count <1..6>` または `bun run cli workflow --json`（`.layoutCatalog`）で確認できます。
 
-| コマ数     | 内蔵候補プリセット（`[bleed]`=裁ち切り、`[figure=#N]`=立ち絵ぶち抜き枠）                                                                                                                                                                                              |
-| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1 コマ** | `builtin:splash`, `builtin:splash-bleed` `[bleed]`                                                                                                                                                                                                                    |
-| **2 コマ** | `builtin:two-horizontal`, `builtin:two-vertical`, `builtin:two-bleed-hero-top` `[bleed]`                                                                                                                                                                              |
-| **3 コマ** | `builtin:three-horizontal`, `builtin:three-hero-top`, `builtin:three-side-hero`, `builtin:three-hero-bottom`, `builtin:three-bleed-hero-top` `[bleed]`, `builtin:three-bleed-vertical` `[bleed]`, `builtin:three-diagonal`, `builtin:three-figure-left` `[figure=#3]` |
-| **4 コマ** | `builtin:four-grid`, `builtin:four-hero-bottom`, `builtin:four-vertical-hero`, `builtin:four-figure-left` `[figure=#4]`, `builtin:four-hero-top`, `builtin:four-vertical-hero-left`, `builtin:four-bleed-hero-top` `[bleed]`                                          |
-| **5 コマ** | `builtin:five-panel`, `builtin:five-hero-top`, `builtin:five-hero-middle`, `builtin:five-side-hero-right`, `builtin:five-dense-top`, `builtin:five-bleed-hero-top` `[bleed]`                                                                                          |
-| **6 コマ** | `builtin:six-panel`, `builtin:six-hero-right`, `builtin:six-hero-top`, `builtin:six-hero-bottom`, `builtin:six-vertical-hero-right`                                                                                                                                   |
+| コマ数     | 内蔵候補プリセット（`[bleed]`=裁ち切り、`[diagonal]`=斜め割り、`[figure=#N]`=立ち絵ぶち抜き枠）                                                                                                                                                                                                                                                   |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1 コマ** | `builtin:splash`, `builtin:splash-bleed` `[bleed]`                                                                                                                                                                                                                                                                                                    |
+| **2 コマ** | `builtin:two-horizontal`, `builtin:two-vertical`, `builtin:two-bleed-hero-top` `[bleed]`, `builtin:two-diagonal-clash` `[diagonal]`                                                                                                                                                                                                                   |
+| **3 コマ** | `builtin:three-horizontal`, `builtin:three-hero-top`, `builtin:three-side-hero`, `builtin:three-hero-bottom`, `builtin:three-bleed-hero-top` `[bleed]`, `builtin:three-bleed-vertical` `[bleed]`, `builtin:three-diagonal` `[diagonal]`, `builtin:three-figure-left` `[figure=#3]`, `builtin:three-bleed-diagonal-hero` `[diagonal][bleed]`, `builtin:three-slit-insert` `[diagonal]` |
+| **4 コマ** | `builtin:four-grid`, `builtin:four-hero-bottom`, `builtin:four-vertical-hero`, `builtin:four-figure-left` `[figure=#4]`, `builtin:four-hero-top`, `builtin:four-vertical-hero-left`, `builtin:four-bleed-hero-top` `[bleed]`, `builtin:four-diagonal-action` `[diagonal]`, `builtin:four-bleed-diagonal-climax` `[diagonal][bleed]`, `builtin:four-insert-focus` `[diagonal]` |
+| **5 コマ** | `builtin:five-panel`, `builtin:five-hero-top`, `builtin:five-hero-middle`, `builtin:five-side-hero-right`, `builtin:five-dense-top`, `builtin:five-bleed-hero-top` `[bleed]`, `builtin:five-diagonal-rush` `[diagonal]`, `builtin:five-asymmetric-insert` `[diagonal]`                                                                               |
+| **6 コマ** | `builtin:six-panel`, `builtin:six-hero-right`, `builtin:six-hero-top`, `builtin:six-hero-bottom`, `builtin:six-vertical-hero-right`, `builtin:six-diagonal-barrage` `[diagonal]`                                                                                                                                                                      |
+
+- **自由なコマ割りコマンド**:
+  - 戦闘・緩急ページでは `match-layouts --prefer-diagonal` で斜め・インサート系プリセットを優先推薦。
+  - 既存プリセット生成後に `split-panel --angle <-45..45> [--ratio 0.5] [--axis horizontal|vertical]`（または `--line <x1,y1,x2,y2>`）で任意角度の斜め分割が可能。
+  - `get-page` が返す `sharedBoundaries` の ID を使い、`slide-boundary --boundary <id> --delta <num>` や `slant-boundary --boundary <id> --angle <-40..40>` で既存ガターを等幅のまま移動・傾斜できる。
 
 > [!IMPORTANT]
 > **`figure` スロット規約（`requiredRole: "figure"`）**:
@@ -128,7 +140,11 @@ bun run cli health --server http://127.0.0.1:5180
 
 - `compositorAvailable: true` — Rust `manga-compositor` が利用可能（5 層 PSD / クリーン PNG / PDF / SFX 白フチが動作）。
 - `photocraftCliAvailable: true` — `photocraft-cli.exe` が検出済み（PSD ラウンドトリップ検証が可能）。
-- `providers.useFakeByDefault: true` — `GEMINI_API_KEY` / `JEV_API_KEY` 未設定または `GURUGURU_USE_FAKE_PROVIDERS=1` のため、`--provider fake`（決定論的ストーリーボード下絵プレート＋モック Decision 監査）へ自動フォールバックする。本番 GPU 環境では `providers.comfyUiReachable` を確認し、ComfyUI 起動下で利用する。
+- `providers.useFakeByDefault`: `GEMINI_API_KEY` / `JEV_API_KEY` / `OPENROUTER_API_KEY` がすべて未設定、または `GURUGURU_USE_FAKE_PROVIDERS=1` のとき `true`（`--provider fake` へフォールバック）。
+- **実機 GPU（ComfyUI v0.49.3 + OpenRouter `jev-1.16.0`）運用**:
+  - ComfyUI（`http://127.0.0.1:8188`、`flux3-image-klein-int8-convrot.safetensors`, `qwen3vl_4b_int8_convrot.safetensors`, `flux2-vae.safetensors`, `sam3.1_multiplex_fp16.safetensors`, `birefnet_v2_dis5k_bf16.safetensors`）を起動し、`providers.comfyUiReachable: true` を確認する。
+  - OpenRouter 経由で `jev-1.16.0`（`typesafe/jev-1.16`）を使う場合は `OPENROUTER_API_KEY` を設定すれば `defaultDecisionModel: "jev-1.16.0"` が自動選択される。
+  - 実機 GPU を明示強制するときは `prepare-references` / `generate-panel` / `render-sfx` / `rescue-inpaint` / `export-png` / `export-psd` / `export-pdf` すべてに `--provider comfy` を付与する。
 
 ---
 
@@ -181,16 +197,20 @@ bun run cli create-project `
 | `mob`        | 不要（`appearancePrompt` のみ）                                                                            | スキップ（画像不要）                                     | `beast_weapon`, `black_tower`, `aegis_president`, `aegis_trooper`, `drone` |
 
 ```powershell
-# 主役（principal）
-bun run cli upsert-cast --project alice_e01 --id alice --name "アリス・キサラギ" --tier principal `
-  --prompt "short silver-gray hair, sharp determined eyes; young_pilot wears lunar plugsuit, courier wears black leather jacket"
+# 主役（principal）: 共通特徴を先頭 `;` 前に、衣装バリアント別記述を `; <variant>: ...` で分離すると他バリアントへの衣装混入を防げる
+bun run cli upsert-cast --project alice_e01 --id alice --name "アリス・キサラギ" --tier principal --compact `
+  --prompt "short silver-white bob hair, violet eyes, scar under right eye; young_pilot: 10-year-old girl in white-grey lunar plugsuit and helmet; courier: 17-year-old bare-headed courier, no helmet, worn dark leather jacket and cargo pants"
 
-# 準主役（supporting）
-bun run cli upsert-cast --project alice_e01 --id white_rabbit --name "WHITE RABBIT" --tier supporting `
+# 準主役（supporting）+ 話者固定ボイスプロファイル（AI の吹き出し形状・書字方向を全話で統一）
+bun run cli upsert-cast --project alice_e01 --id mira --name "ミラ" --tier supporting --compact `
+  --balloon-style machine --telecom-style machine --writing-mode vertical-rl `
+  --prompt "holographic translucent cyan AI interface avatar"
+
+bun run cli upsert-cast --project alice_e01 --id white_rabbit --name "WHITE RABBIT" --tier supporting --compact `
   --prompt "sleek 18m white humanoid mecha, twin long rabbit-ear sensor antennae, deep left-chest scar, cyan optics"
 
 # 端役（mob: appearancePrompt 必須・参照画像不要）
-bun run cli upsert-cast --project alice_e01 --id drone --name "追跡・戦闘ドローン" --tier mob `
+bun run cli upsert-cast --project alice_e01 --id drone --name "追跡・戦闘ドローン" --tier mob --compact `
   --prompt "angular matte-black hovering AEGIS combat drone with crimson targeting laser"
 ```
 
@@ -225,8 +245,10 @@ bun run cli upsert-section `
   --location "hangar_7_battlefield" `
   --time "cyan_blast_light" `
   --cast-variants "alice=courier" `
+  --cast-conditions "alice=dislocated left shoulder, torn left jacket sleeve" `
   --bg-anchors "establishing=<bgSlotId>" `
   --props "<miraCubePropSlotId>" `
+  --prop-scales "mira_black_cube=palm-sized 8cm cube" `
   --style-slot "<styleSlotId>"
 ```
 
@@ -289,15 +311,19 @@ bun run cli create-page `
 `create-page` の返却値 `outcome.page.version`（通常 `1`）から順に `--expected-version` をインクリメントしながら進めます。
 
 ```powershell
-# 1. コマ属性（shotScale / backgroundMode / viewTag）
+# 1. コマ属性（shotScale / backgroundMode / viewTag / 小道具スコープ / 非破壊 crop）
 bun run cli update-panel --project alice_e01 --page p19 --expected-version 1 `
-  --panel payoff --shot-scale wide --bg-mode effect --view-tag core_pierce_climax
+  --panel payoff --shot-scale wide --bg-mode effect --view-tag core_pierce_climax --active-props none
 
-# 2. 見せ場コマの部分ぶち抜き設定（上・右辺の overscanMargin=0.06、白フチ halo=0.008）
+# 2. 任意角度の斜め分割や共有ガターの傾斜（自由なコマ割りが必要なページで使用）
+# bun run cli split-panel --project alice_e01 --page p19 --expected-version 2 --panel payoff --angle -14 --ratio 0.55
+# bun run cli slant-boundary --project alice_e01 --page p19 --expected-version 2 --boundary boundary-0 --angle -12
+
+# 3. 見せ場コマの部分ぶち抜き設定（上・右辺の overscanMargin=0.06、白フチ halo=0.008）
 bun run cli set-protrusion --project alice_e01 --page p19 --expected-version 2 `
   --panel payoff --edges top,right --margin 0.06 --halo 0.008
 
-# 3. 2D ステージポーン配置（--panel-bbox はコマ内相対 0..1。ぶち抜き対象は許可辺側を負値/-0.18 や 1.08 へ伸ばす）
+# 4. 2D ステージポーン配置（--panel-bbox はコマ内相対 0..1。所持小道具 --held-prop やダメージ状態 --condition も指定可）
 bun run cli upsert-pawn --project alice_e01 --page p19 --expected-version 3 `
   --panel payoff --id p19_b3_rabbit --cast white_rabbit --variant base `
   --panel-bbox 0.38,-0.18,1.08,0.94 --facing W --elevation low `
@@ -332,10 +358,10 @@ bun run cli generate-panel --project alice_e01 --page p19 --panel payoff      --
 # 最新バージョンを念のため取得
 bun run cli get-page --project alice_e01 --page p19
 
-# SFX 登録（--panel-center はコマ内相対座標、--rotation は度数）
+# SFX 登録（--panel-center はコマ内相対座標、--rotation は度数、--style / --halo-style は省略時 auto で音響自動分類＆暗背景適応フチ）
 bun run cli upsert-sfx --project alice_e01 --page p19 --expected-version 7 `
   --id p19_sfx2 --panel payoff --text "ズガァァン" `
-  --panel-center 0.28,0.24 --size 0.30,0.13 --stage clean --rotation -16
+  --panel-center 0.28,0.24 --size 0.30,0.13 --stage clean --style impact --halo-style auto --rotation -16
 
 # 2 段階レンダリング（通常 SFX は --stage draft、決め SFX は --stage clean）
 bun run cli render-sfx --project alice_e01 --page p19 --sfx p19_sfx2 --stage clean --provider fake
@@ -419,9 +445,10 @@ bun run cli auto-balloons --project alice_e01 --page p19 --expected-version 9 --
 | `monitor` / `machine` | 控えめ角丸（`roundRect`）  | 常に抑止                                                                         | HUD・モニター表示・機械音声              |
 | `thought`             | 雲形＋3連小円（`thought`） | 話者方向 3 連丸                                                                  | モノローグ・心の声                       |
 
-- **ルビ記法**: `｜人工衛星《サテライト》` または `漢字《かんじ》` をそのまま `text` に書くと `fontkit` 縦書きルビ＋縦中横で自動組版される。`《生命維持限界》` のような単独二重山括弧は通常括弧のまま保持される。
+- **ルビ記法とコードネーム保護**: 明示パイプ `｜人工衛星《サテライト》` は任意ルビに対応。暗黙漢字ルビ `漢字《かんじ》` はかな表記のみに限定されるため、`企業連合《AEGIS》` や `機動兵器《WHITE RABBIT》`・`《生命維持限界》` は誤ルビ化されず通常括弧のまま保持される。また英単語（`ALICE//REBOOT`, `WHITE RABBIT`, `AEGIS`, `RED QUEEN`）は語中分割されず、`RED QUEEN` のような複数語英字フレーズでも縦中横混在を起こさない。
+- **話者ラベル（`speakerLabel`）**: 未登録キャストや画面外通信（`ゲン（通信）`, `男の声（記憶）`, `AEGIS兵（拡声）` 等）は `speakerCastId` を省略（または `null`）しつつ `speakerLabel` を必ず設定すると、`export-dialogue`（`.txt` / `.json`）に話者名が欠落なく出力される。
 - **任意位置ヒント**: 最終ページの `END OF EPISODE 1` を RTL 出口の左下に固定したい場合などは、item に `"preferredCenter": [0.22, 1.33]` を指定できる。
-- **未配置チェック**: レスポンスの `outcome.unplacedBalloonIds` を必ず確認する。空でなければ `fontSize` を `0.0185` → `0.016` → `0.014` へ段階縮小して再実行し、**未配置 0 件**を保証する。
+- **未配置チェック**: レスポンスの `outcome.unplacedBalloonIds` を必ず確認する。空でなければ `fontSize` を `0.0185` → `0.016` → `0.014` へ段階縮小（3 吹き出し密集コマでは同一コマ内の兄弟吹き出しも `0.016` へ統一）して再実行し、**未配置 0 件**を保証する。また `generate-panel` で得た SAM3 顔回避ゾーンと各ポーン頭部領域は自動結合される。
 
 ---
 

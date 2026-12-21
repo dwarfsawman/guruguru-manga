@@ -2,7 +2,7 @@
   "1": {
     "class_type": "UNETLoader",
     "inputs": {
-      "unet_name": "flux3_klein_sd_int8_convrot.safetensors",
+      "unet_name": "flux3-image-klein-int8-convrot.safetensors",
       "weight_dtype": "default"
     }
   },
@@ -10,13 +10,13 @@
     "class_type": "CLIPLoader",
     "inputs": {
       "clip_name": "qwen3vl_4b_int8_convrot.safetensors",
-      "type": "flux2"
+      "type": "flux3"
     }
   },
   "3": {
     "class_type": "VAELoader",
     "inputs": {
-      "vae_name": "flux2_vae.safetensors"
+      "vae_name": "flux2-vae.safetensors"
     }
   },
   "4": {
@@ -28,21 +28,17 @@
     }
   },
   "5": {
-    "class_type": "CLIPTextEncodeFlux",
+    "class_type": "CLIPTextEncode",
     "inputs": {
       "clip": ["2", 0],
-      "clip_l": "",
-      "t5xxl": "",
-      "guidance": 3.5
+      "text": ""
     }
   },
   "6": {
-    "class_type": "CLIPTextEncodeFlux",
+    "class_type": "CLIPTextEncode",
     "inputs": {
       "clip": ["2", 0],
-      "clip_l": "",
-      "t5xxl": "",
-      "guidance": 3.5
+      "text": ""
     }
   },
   "101": {

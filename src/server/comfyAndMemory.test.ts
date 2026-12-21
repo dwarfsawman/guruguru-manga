@@ -8,6 +8,7 @@ import { MangaStore } from "./db";
 import {
   CastTierGateError,
   compilePanelGenerationPlan,
+  resolveCastAppearanceForVariant,
   saveProjectAssetBytes,
 } from "./generationPipeline";
 import { createBinaryRectMaskPng } from "./pngMaskStats";
@@ -187,9 +188,9 @@ describe("Phase 4 ComfyUI fixed 4-graph driver & Cast Tier / StorySection memory
         seed: 99,
       });
       expect(inp.graphId).toBe("flux3_inpaint");
-      expect(submittedGraphs[1]!["8"]!.class_type).toBe(
-        "InpaintModelConditioning",
-      );
+      expect(submittedGraphs[1]!["8"]!.class_type).toBe("VAEEncode");
+      expect(submittedGraphs[1]!["12"]!.class_type).toBe("ReferenceLatent");
+      expect(submittedGraphs[1]!["13"]!.class_type).toBe("SetLatentNoiseMask");
 
       // 3. sam3_detect (computes exact maskAreaRatio & detectedNormalizedBBox from mask PNG)
       const sam3 = await comfy.detectSam3({
@@ -421,5 +422,19 @@ describe("Phase 4 ComfyUI fixed 4-graph driver & Cast Tier / StorySection memory
     expect(
       effectPlan.references.find((r) => r.category === "background"),
     ).toBeUndefined();
+  });
+
+  test("resolveCastAppearanceForVariant isolates active variant costume clauses without leaking other variants", () => {
+    const prompt =
+      "short silver hair, sharp blue eyes; young_pilot: white lunar plugsuit with open-visor helmet; courier: black leather jacket and cargo pants, no helmet";
+    const pilot = resolveCastAppearanceForVariant(prompt, "young_pilot");
+    expect(pilot).toContain("short silver hair");
+    expect(pilot).toContain("white lunar plugsuit");
+    expect(pilot).not.toContain("black leather jacket");
+
+    const courier = resolveCastAppearanceForVariant(prompt, "courier");
+    expect(courier).toContain("short silver hair");
+    expect(courier).toContain("black leather jacket");
+    expect(courier).not.toContain("lunar plugsuit");
   });
 });

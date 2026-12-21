@@ -379,6 +379,15 @@ export async function auditPanelImage(
     },
   };
 
+  if (plan.references.some((r) => r.category === "prop")) {
+    questions.prop_consistency_ok = {
+      type: "noul",
+      instructions:
+        "Do any key props or vehicles match their reference design and physical scale without unintended duplicate copies?",
+      repairTargetNoun: "prop",
+    };
+  }
+
   plan.mustNotChange.forEach((item, idx) => {
     questions[`must_not_change_${idx}`] = {
       type: "noul",
@@ -609,11 +618,13 @@ export async function runPanelGenerationAndRepairLoop(
     return best!;
   };
 
+  const runTag = Date.now().toString(36);
+  const runRevisionIds = new Set<string>();
   const currentBest = await generateBestCandidate(0);
   let currentPath = await saveProjectAssetBytes(
     deps.store,
     opts.projectId,
-    `panels/${plan.slotId}_txt2img_${currentBest.seed}.png`,
+    `panels/${plan.slotId}_txt2img_${runTag}_${currentBest.seed}.png`,
     currentBest.bytes,
   );
   const recOut = deps.engine.execute({
@@ -631,6 +642,7 @@ export async function runPanelGenerationAndRepairLoop(
   });
   revisionsCreated += 1;
   let activeRev = recOut.revision!;
+  runRevisionIds.add(activeRev.id);
   let lastAudit = currentBest.audit;
 
   // Reroll loop if overall composition fails
@@ -640,7 +652,7 @@ export async function runPanelGenerationAndRepairLoop(
     const nextPath = await saveProjectAssetBytes(
       deps.store,
       opts.projectId,
-      `panels/${plan.slotId}_reroll_${nextCandidate.seed}.png`,
+      `panels/${plan.slotId}_reroll_${runTag}_${nextCandidate.seed}.png`,
       nextCandidate.bytes,
     );
     const nextRec = deps.engine.execute({
@@ -657,6 +669,9 @@ export async function runPanelGenerationAndRepairLoop(
       },
     });
     revisionsCreated += 1;
+    if (nextRec.revision) {
+      runRevisionIds.add(nextRec.revision.id);
+    }
     if (nextRec.rolledBackToParent) {
       rollbacksTriggered += 1;
     } else {
@@ -707,7 +722,7 @@ export async function runPanelGenerationAndRepairLoop(
     const inpaintPath = await saveProjectAssetBytes(
       deps.store,
       opts.projectId,
-      `panels/${plan.slotId}_inpaint_${inpaintSeed}.png`,
+      `panels/${plan.slotId}_inpaint_${runTag}_${inpaintSeed}.png`,
       inpainted.pngBytes,
     );
 
@@ -740,6 +755,9 @@ export async function runPanelGenerationAndRepairLoop(
       },
     });
     revisionsCreated += 1;
+    if (inpaintRec.revision) {
+      runRevisionIds.add(inpaintRec.revision.id);
+    }
 
     if (inpaintRec.rolledBackToParent) {
       rollbacksTriggered += 1;
@@ -751,13 +769,16 @@ export async function runPanelGenerationAndRepairLoop(
     }
   }
 
-  // Final status: approved/ready if passed; otherwise select best revision and stop in awaiting_review (ADR-007)
+  // Final status: approved/ready if passed; otherwise select best revision from THIS generation run and stop in awaiting_review (ADR-007)
   let finalStatus: SlotStatus;
   if (lastAudit.passed) {
     finalStatus = "approved";
   } else {
     const allRevs = deps.store.listRevisionsForSlot(plan.slotId);
-    const bestRev = selectBestRevisionOnBudgetExhausted(allRevs);
+    const currentRunRevs = allRevs.filter((r) => runRevisionIds.has(r.id));
+    const bestRev = selectBestRevisionOnBudgetExhausted(
+      currentRunRevs.length > 0 ? currentRunRevs : allRevs,
+    );
     if (bestRev && bestRev.id !== activeRev.id) {
       deps.engine.execute({
         actor: "agent",
@@ -789,6 +810,11 @@ export async function runPanelGenerationAndRepairLoop(
     deps.imageProvider,
     plan,
     currentPath,
+  );
+  // Persist detected face zones so resumed / subsequent auto-balloons calls inherit them automatically
+  deps.store.setSetting(
+    `panelFaceAvoidZones:${plan.slotId}`,
+    detectedFaceAvoidZones,
   );
 
   return {

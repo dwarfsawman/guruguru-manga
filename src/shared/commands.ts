@@ -35,6 +35,11 @@ export type CommandActor = (typeof COMMAND_ACTORS)[number];
 
 const FiniteNum = z.number().finite();
 const PointPair = z.tuple([FiniteNum, FiniteNum]);
+const BoundsTuple = z
+  .tuple([FiniteNum, FiniteNum, FiniteNum, FiniteNum])
+  .refine(([x1, y1, x2, y2]) => x2 > x1 && y2 > y1, {
+    message: "bounds must satisfy x2 > x1 and y2 > y1",
+  });
 
 const CastTierSchema: z.ZodType<CastTier> = z.enum([
   "principal",
@@ -42,11 +47,29 @@ const CastTierSchema: z.ZodType<CastTier> = z.enum([
   "mob",
 ]);
 
+const CastVoiceProfileSchema = z.object({
+  balloonStyle: z
+    .enum([
+      "normal",
+      "thought",
+      "shout",
+      "telecom",
+      "machine",
+      "vo",
+      "caption",
+      "monitor",
+    ])
+    .optional(),
+  telecomStyle: z.enum(["telecom", "machine", "normal"]).optional(),
+  writingMode: z.enum(["vertical-rl", "horizontal-tb"]).optional(),
+});
+
 export const CastDefinitionSchema: z.ZodType<CastDefinition> = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   tier: CastTierSchema,
   appearancePrompt: z.string(),
+  voiceProfile: CastVoiceProfileSchema.optional(),
 });
 
 export const ReferenceRoleSchema: z.ZodType<ReferenceRole> = z.enum([
@@ -100,6 +123,12 @@ export const UpsertCastCommandSchema = z.object({
   cast: CastDefinitionSchema,
 });
 
+export const PropSpecSchema = z.object({
+  name: z.string().min(1).optional(),
+  scaleNote: z.string().max(200).optional(),
+  unique: z.boolean().optional(),
+});
+
 export const UpsertStorySectionCommandSchema = z.object({
   type: z.literal("upsert-story-section"),
   projectId: z.string().min(1),
@@ -112,6 +141,8 @@ export const UpsertStorySectionCommandSchema = z.object({
     castVariants: z.record(z.string(), z.string()).default({}),
     backgroundAnchors: z.record(z.string(), z.string()).default({}),
     propSlotIds: z.array(z.string().min(1)).max(2).default([]),
+    propSpecs: z.record(z.string(), PropSpecSchema).default({}),
+    castConditions: z.record(z.string(), z.string()).default({}),
     styleSlotId: z.string().min(1).nullable().default(null),
   }),
 });
@@ -128,6 +159,18 @@ export const CreatePageCommandSchema = z.object({
   externalTemplateJson5: z.string().min(1).optional(),
   /** 直接 SPEC v0.4 標準オブジェクトを指定する場合。 */
   spec: SpecPageV04Schema.optional(),
+});
+
+export const ReorderPagesCommandSchema = z.object({
+  type: z.literal("reorder-pages"),
+  projectId: z.string().min(1),
+  orderedPageIds: z.array(z.string().min(1)).min(1),
+});
+
+export const DeletePageCommandSchema = z.object({
+  type: z.literal("delete-page"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
 });
 
 export const ReplacePageSpecCommandSchema = z.object({
@@ -169,6 +212,15 @@ export const SlideSharedBoundaryCommandSchema = z.object({
   delta: FiniteNum,
 });
 
+export const SlantSharedBoundaryCommandSchema = z.object({
+  type: z.literal("slant-shared-boundary"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  boundaryId: z.string().min(1),
+  angleDeg: FiniteNum.min(-40).max(40),
+});
+
 export const UpsertStagePawnCommandSchema = z.object({
   type: z.literal("upsert-stage-pawn"),
   projectId: z.string().min(1),
@@ -206,6 +258,29 @@ export const ResolveFeedbackPinCommandSchema = z.object({
   resolved: z.boolean().default(true),
 });
 
+export const UpdateFeedbackPinCommandSchema = z.object({
+  type: z.literal("update-feedback-pin"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  panelId: z.string().min(1),
+  pinId: z.string().min(1),
+  instruction: z.string().min(1).optional(),
+  targetNoun: z.string().min(1).nullable().optional(),
+  position: PointPair.optional(),
+  region: BoundsTuple.nullable().optional(),
+  resolved: z.boolean().optional(),
+});
+
+export const RemoveFeedbackPinCommandSchema = z.object({
+  type: z.literal("remove-feedback-pin"),
+  projectId: z.string().min(1),
+  pageId: z.string().min(1),
+  expectedVersion: z.number().int().min(1),
+  panelId: z.string().min(1),
+  pinId: z.string().min(1),
+});
+
 export const SetPanelProtrusionCommandSchema = z.object({
   type: z.literal("set-panel-protrusion"),
   projectId: z.string().min(1),
@@ -228,6 +303,7 @@ export const UpdatePanelAttributesCommandSchema = z.object({
     .optional(),
   viewTag: z.string().min(1).nullable().optional(),
   crop: PanelCropV04Schema.nullable().optional(),
+  activePropIds: z.array(z.string().min(1)).max(4).nullable().optional(),
 });
 
 export const AutoLayoutBalloonsCommandSchema = z.object({
@@ -236,6 +312,8 @@ export const AutoLayoutBalloonsCommandSchema = z.object({
   pageId: z.string().min(1),
   expectedVersion: z.number().int().min(1),
   seed: z.number().int().default(1),
+  /** コマ外接面積に対する吹き出し合計面積の推奨上限（0.15..0.95、既定 0.46）。 */
+  maxPanelCoverageRatio: FiniteNum.min(0.15).max(0.95).optional(),
   avoidZones: z
     .array(
       z.object({
@@ -269,9 +347,7 @@ export const AutoLayoutBalloonsCommandSchema = z.object({
         ])
         .optional(),
       shape: SpecBalloonV04Schema.shape.shape.optional(),
-      writingMode: z
-        .enum(["vertical-rl", "horizontal-tb"])
-        .default("vertical-rl"),
+      writingMode: z.enum(["vertical-rl", "horizontal-tb"]).optional(),
       fontSize: FiniteNum.min(0.012).max(0.2).optional(),
       preferredPanelId: z.string().min(1).nullable().optional(),
       /** `preferredPanelId` のエイリアス（SpecBalloonV04 と統一）。両方指定時は `preferredPanelId` を優先。 */
@@ -340,14 +416,19 @@ export const MangaCommandSchema = z.discriminatedUnion("type", [
   UpsertCastCommandSchema,
   UpsertStorySectionCommandSchema,
   CreatePageCommandSchema,
+  ReorderPagesCommandSchema,
+  DeletePageCommandSchema,
   ReplacePageSpecCommandSchema,
   MovePanelVertexCommandSchema,
   SplitPanelCommandSchema,
   SlideSharedBoundaryCommandSchema,
+  SlantSharedBoundaryCommandSchema,
   UpsertStagePawnCommandSchema,
   RemoveStagePawnCommandSchema,
   AddFeedbackPinCommandSchema,
+  UpdateFeedbackPinCommandSchema,
   ResolveFeedbackPinCommandSchema,
+  RemoveFeedbackPinCommandSchema,
   SetPanelProtrusionCommandSchema,
   UpdatePanelAttributesCommandSchema,
   AutoLayoutBalloonsCommandSchema,
@@ -424,6 +505,7 @@ export interface CommandExecutionOutcome {
   commandType: MangaCommand["type"];
   projectId: string;
   page?: PageRecord;
+  pages?: PageRecord[];
   project?: ProjectRecord;
   storySection?: StorySectionRecord;
   slot?: PanelSlot | ReferenceSlot;

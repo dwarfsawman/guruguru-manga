@@ -1203,4 +1203,171 @@ describe("Self-descriptive Agent CLI, Script/Layout APIs, Reference Gate & Clean
     expect(cliErrJson.code).toBe("cli-error");
     expect(cliErrJson.hint).toContain("workflow --json");
   });
+
+  test("Real-GPU Visual QA regressions: speakerLabel dialogue export, protrusionEdges match-layouts, SFX panel clamping, and dedicated CLI help", async () => {
+    // 1. match-layouts prefers interior top clearance when protrusionEdges: ["top"] is specified
+    const matchRes = await invokeCli([
+      "match-layouts",
+      "--json",
+      JSON.stringify([
+        { visualScale: "small", totalCharacters: 8, balloonCount: 1 },
+        { visualScale: "medium", totalCharacters: 14, balloonCount: 1 },
+        { visualScale: "medium", totalCharacters: 12, balloonCount: 1 },
+        {
+          visualScale: "large",
+          totalCharacters: 8,
+          balloonCount: 1,
+          protrusionEdges: ["top"],
+        },
+      ]),
+    ]);
+    expect(matchRes.code).toBe(0);
+    const matched = JSON.parse(matchRes.stdout) as {
+      selected: Array<{ layoutId: string }>;
+    };
+    expect(matched.selected[0]!.layoutId).toBe("builtin:four-hero-bottom");
+
+    // 2. upsert-sfx clamps panel-bound SFX inside parent panel bounds + auto-balloons preserves speakerLabel in dialogue.txt
+    expect(
+      (
+        await invokeCli([
+          "create-project",
+          "--id",
+          "qa_feedback",
+          "--title",
+          "QA Feedback",
+          "--dir",
+          "rtl",
+        ])
+      ).code,
+    ).toBe(0);
+    expect(
+      (
+        await invokeCli([
+          "create-page",
+          "--project",
+          "qa_feedback",
+          "--id",
+          "p01",
+          "--number",
+          "1",
+          "--preset",
+          "builtin:four-hero-bottom",
+        ])
+      ).code,
+    ).toBe(0);
+
+    // Intentionally place an SFX right at the far left edge (rx=0.0) of top-right panel -> must clamp inside panel bounds
+    const sfxRes = await invokeCli([
+      "upsert-sfx",
+      "--project",
+      "qa_feedback",
+      "--page",
+      "p01",
+      "--expected-version",
+      "1",
+      "--id",
+      "sfx_edge",
+      "--panel",
+      "setup-right",
+      "--text",
+      "ブォォン",
+      "--panel-center",
+      "0.0,0.5",
+      "--size",
+      "0.22,0.10",
+      "--stage",
+      "draft",
+    ]);
+    expect(sfxRes.code).toBe(0);
+    const sfxPage = JSON.parse(sfxRes.stdout).outcome.page as {
+      version: number;
+      spec: {
+        panels: Array<{
+          id: string;
+          shape: {
+            type: string;
+            points?: [number, number][];
+            bounds?: [number, number, number, number];
+          };
+        }>;
+        sfx: Array<{
+          id: string;
+          center: [number, number];
+          size: [number, number];
+        }>;
+      };
+    };
+    const rightPanel = sfxPage.spec.panels.find((p) => p.id === "setup-right")!;
+    const minPanelX = rightPanel.shape.bounds
+      ? rightPanel.shape.bounds[0]
+      : Math.min(...(rightPanel.shape.points ?? []).map((pt) => pt[0]));
+    const clampedSfx = sfxPage.spec.sfx.find((s) => s.id === "sfx_edge")!;
+    expect(
+      clampedSfx.center[0] - clampedSfx.size[0] * 0.5,
+    ).toBeGreaterThanOrEqual(minPanelX - 1e-3);
+
+    // auto-balloons with unregistered off-screen speaker (speakerCastId omitted, speakerLabel set)
+    const balloonsPath = join(tempDir, "speaker_label_balloons.json");
+    await Bun.write(
+      balloonsPath,
+      JSON.stringify({
+        items: [
+          {
+            id: "b_gen",
+            panelId: "setup-right",
+            text: "速度違反、今月七件目だぞ！",
+            speakerLabel: "ゲン（通信）",
+            semanticKind: "dialogue",
+            balloonStyle: "telecom",
+            writingMode: "vertical-rl",
+          },
+        ],
+      }),
+    );
+    expect(
+      (
+        await invokeCli([
+          "auto-balloons",
+          "--project",
+          "qa_feedback",
+          "--page",
+          "p01",
+          "--expected-version",
+          String(sfxPage.version),
+          "--file",
+          balloonsPath,
+        ])
+      ).code,
+    ).toBe(0);
+
+    const dlgPath = join(tempDir, "qa_feedback_dialogue.txt");
+    expect(
+      (
+        await invokeCli([
+          "export-dialogue",
+          "--project",
+          "qa_feedback",
+          "--format",
+          "txt",
+          "--out",
+          dlgPath,
+        ])
+      ).code,
+    ).toBe(0);
+    const dlgTxt = await Bun.file(dlgPath).text();
+    expect(dlgTxt).toContain("ゲン（通信）: 速度違反、今月七件目だぞ！");
+
+    // 3. Dedicated --help pages exist for generation & export subcommands
+    for (const sub of [
+      "generate-panel",
+      "export-psd",
+      "get-page",
+      "render-sfx",
+    ]) {
+      const helpRes = await invokeCli([sub, "--help"]);
+      expect(helpRes.code).toBe(0);
+      expect(helpRes.stdout).not.toContain("No dedicated help page");
+    }
+  });
 });

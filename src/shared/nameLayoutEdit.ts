@@ -422,6 +422,99 @@ export function moveBoundaryAlongNormal(
 }
 
 /**
+ * 共有境界を中心点まわりに `angleDeltaRad` だけ傾斜させ、両側のコマ辺を一定ガター幅のまま
+ * 隣接辺（外周マージンや交差ガター）との直線交点へスライドさせる。
+ * これにより、外周枠や T 字交差の縦ガターを真っ直ぐ保ったまま自由な斜めコマ割りができる。
+ */
+export function slantSharedBoundary(
+  layout: PageLayout,
+  boundary: SharedBoundary,
+  angleDeltaRad: number,
+): PageLayout {
+  if (!Number.isFinite(angleDeltaRad) || Math.abs(angleDeltaRad) <= EPS) {
+    return clonePageLayout(layout);
+  }
+  const origPolys = new Map<number, [number, number][]>();
+  for (const entry of boundary.edges) {
+    if (!origPolys.has(entry.ref.panelIndex)) {
+      const pts = polygonOf(layout, entry.ref.panelIndex);
+      if (pts)
+        origPolys.set(
+          entry.ref.panelIndex,
+          pts.map(([x, y]) => [x, y]),
+        );
+    }
+  }
+
+  const clone = clonePageLayout(layout);
+  const cos = Math.cos(angleDeltaRad);
+  const sin = Math.sin(angleDeltaRad);
+  const [nx, ny] = boundary.normal;
+  const newNormal: [number, number] = [
+    nx * cos - ny * sin,
+    nx * sin + ny * cos,
+  ];
+  const halfGutter = boundary.gutterWidth / 2;
+  const [cx, cy] = boundary.center;
+
+  const intersectEdgeWithOffsetLine = (
+    anchor: readonly [number, number],
+    moving: readonly [number, number],
+    lineOrigin: readonly [number, number],
+  ): [number, number] => {
+    const dx = moving[0] - anchor[0];
+    const dy = moving[1] - anchor[1];
+    const denom = dx * newNormal[0] + dy * newNormal[1];
+    if (Math.abs(denom) > 1e-3) {
+      const rhs =
+        (lineOrigin[0] - anchor[0]) * newNormal[0] +
+        (lineOrigin[1] - anchor[1]) * newNormal[1];
+      const t = rhs / denom;
+      if (Number.isFinite(t) && t > 0.05 && t < 4.0) {
+        return clampVertex(
+          anchor[0] + dx * t,
+          anchor[1] + dy * t,
+          clone.page.height,
+        );
+      }
+    }
+    // フォールバック: 隣接辺がほぼ平行な場合は moving 点を直接回転投影
+    const rx = moving[0] - cx;
+    const ry = moving[1] - cy;
+    const rotX = cx + rx * cos - ry * sin;
+    const rotY = cy + rx * sin + ry * cos;
+    return clampVertex(rotX, rotY, clone.page.height);
+  };
+
+  for (const entry of boundary.edges) {
+    const orig = origPolys.get(entry.ref.panelIndex);
+    const panel = clone.panels[entry.ref.panelIndex];
+    if (!orig || !panel || panel.shape.type !== "polygon") continue;
+    const n = orig.length;
+    if (n < 3) continue;
+    const i0 = entry.ref.edgeIndex % n;
+    const i1 = (entry.ref.edgeIndex + 1) % n;
+    const iPrev = (i0 - 1 + n) % n;
+    const iNext = (i1 + 1) % n;
+    const lineOrigin: [number, number] = [
+      cx + newNormal[0] * halfGutter * entry.side,
+      cy + newNormal[1] * halfGutter * entry.side,
+    ];
+    panel.shape.points[i0] = intersectEdgeWithOffsetLine(
+      orig[iPrev]!,
+      orig[i0]!,
+      lineOrigin,
+    );
+    panel.shape.points[i1] = intersectEdgeWithOffsetLine(
+      orig[iNext]!,
+      orig[i1]!,
+      lineOrigin,
+    );
+  }
+  return clone;
+}
+
+/**
  * 共有境界のガター幅を newGutter へ変更する。中心線は動かさず、両側の辺を対称に動かす
  * (newGutter=0 で完全に詰まる)。負値は 0 に丸める。
  */
@@ -745,6 +838,45 @@ function classifyLayoutIssues(
   return { ok: errors.length === 0, issues, errors, warnings };
 }
 
+function segmentsProperlyIntersect(
+  a: readonly [number, number],
+  b: readonly [number, number],
+  c: readonly [number, number],
+  d: readonly [number, number],
+): boolean {
+  const cross = (
+    p: readonly [number, number],
+    q: readonly [number, number],
+    r: readonly [number, number],
+  ) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  const c1 = cross(a, b, c);
+  const c2 = cross(a, b, d);
+  const c3 = cross(c, d, a);
+  const c4 = cross(c, d, b);
+  return (
+    ((c1 > EPS && c2 < -EPS) || (c1 < -EPS && c2 > EPS)) &&
+    ((c3 > EPS && c4 < -EPS) || (c3 < -EPS && c4 > EPS))
+  );
+}
+
+function polygonHasSelfIntersection(
+  points: readonly [number, number][],
+): boolean {
+  const n = points.length;
+  if (n < 4) return false;
+  for (let i = 0; i < n; i += 1) {
+    const a = points[i]!;
+    const b = points[(i + 1) % n]!;
+    for (let j = i + 2; j < n; j += 1) {
+      if (i === 0 && j === n - 1) continue;
+      const c = points[j]!;
+      const d = points[(j + 1) % n]!;
+      if (segmentsProperlyIntersect(a, b, c, d)) return true;
+    }
+  }
+  return false;
+}
+
 export function validateEditedNameLayout(
   edited: PageLayout,
   base: PageLayout,
@@ -809,6 +941,13 @@ export function validateEditedNameLayout(
           message: `コマ「${editedPanel.id}」の頂点列が不正です(3点以上・有限値が必要)。`,
         });
         continue;
+      }
+      if (polygonHasSelfIntersection(shape.points)) {
+        issues.push({
+          code: "invalid-shape",
+          panelId: editedPanel.id,
+          message: `コマ「${editedPanel.id}」の辺が自己交差しています。`,
+        });
       }
       if (polygonArea(shape.points) < MIN_PANEL_AREA) {
         issues.push({

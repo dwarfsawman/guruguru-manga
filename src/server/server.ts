@@ -12,9 +12,11 @@ import { orderPanelsByReadingDirection } from "../shared/dialogueAutoLayout";
 import {
   PRINCIPAL_REQUIRED_REFERENCE_ROLES,
   SUPPORTING_REQUIRED_REFERENCE_ROLES,
+  type CompiledReferenceEntry,
   type ReferenceRole,
 } from "../shared/domain";
 import { parseFountain } from "../shared/fountain";
+import { extractLayoutFeatures } from "../shared/layoutFeatures";
 import {
   buildPanelDemand,
   feasibleLayouts,
@@ -30,8 +32,12 @@ import {
   resolveScriptMangaLayout,
 } from "../shared/layoutPresets";
 import type { MangaVisualScale } from "../shared/mangaTypes";
+import {
+  detectSharedBoundaries,
+  toEditableNameLayout,
+} from "../shared/nameLayoutEdit";
 import { panelBounds } from "../shared/pageLayout";
-import { pageLayoutToSpecV04 } from "../shared/specV04";
+import { pageLayoutToSpecV04, specV04ToPageLayout } from "../shared/specV04";
 import {
   ArchiveSecurityError,
   exportProjectZipBytes,
@@ -63,6 +69,7 @@ import { configureFontScanner, listFonts } from "./fonts";
 import {
   CastTierGateError,
   formatCastGateIssueRecovery,
+  resolveCastAppearanceForVariant,
   resolveProjectAssetPath,
   saveProjectAssetBytes,
 } from "./generationPipeline";
@@ -276,10 +283,21 @@ export function startMangaServer(
   const development =
     options.development ?? process.env.NODE_ENV !== "production";
   const compositorBinPath = resolveCompositorBinary(options.compositorBinPath);
+  const geminiApiKeyConfigured = Boolean(process.env.GEMINI_API_KEY);
+  const jevApiKeyConfigured = Boolean(
+    process.env.JEV_API_KEY ||
+    process.env.TYPESAFE_API_KEY ||
+    process.env.OPENROUTER_API_KEY,
+  );
+  const openRouterApiKeyConfigured = Boolean(process.env.OPENROUTER_API_KEY);
   const useFakeByDefault =
     options.useFakeProviders ??
     (process.env.GURUGURU_USE_FAKE_PROVIDERS === "1" ||
-      (!process.env.GEMINI_API_KEY && !process.env.JEV_API_KEY));
+      (!geminiApiKeyConfigured && !jevApiKeyConfigured));
+  const defaultDecisionModel: DecisionModelId =
+    !geminiApiKeyConfigured && jevApiKeyConfigured
+      ? "jev-1.16.0"
+      : "gemini-decision-2";
 
   let cachedClientBundle: string | null = null;
   async function getClientBundleJs(): Promise<string> {
@@ -308,8 +326,10 @@ export function startMangaServer(
   };
 
   const pickDecisionProviders = (
-    primaryModel: DecisionModelId = "gemini-decision-2",
-    secondaryModel: DecisionModelId = "jev-1.16.0",
+    primaryModel: DecisionModelId = defaultDecisionModel,
+    secondaryModel: DecisionModelId = primaryModel === "gemini-decision-2"
+      ? "jev-1.16.0"
+      : "gemini-decision-2",
     forceFake?: boolean,
   ): { primary: DecisionProvider; secondary: DecisionProvider } => {
     const useFake = forceFake ?? useFakeByDefault;
@@ -382,17 +402,75 @@ export function startMangaServer(
         },
       },
 
+      "/favicon.svg": {
+        GET: async () => {
+          return new Response(Bun.file(resolve(CLIENT_DIR, "favicon.svg")), {
+            headers: {
+              "Content-Type": "image/svg+xml; charset=utf-8",
+              "Cache-Control": "public, max-age=3600",
+            },
+          });
+        },
+      },
+
+      "/spiral.svg": {
+        GET: async () => {
+          return new Response(Bun.file(resolve(CLIENT_DIR, "spiral.svg")), {
+            headers: {
+              "Content-Type": "image/svg+xml; charset=utf-8",
+              "Cache-Control": "public, max-age=3600",
+            },
+          });
+        },
+      },
+
+      "/favicon.png": {
+        GET: async () => {
+          return new Response(Bun.file(resolve(CLIENT_DIR, "favicon.png")), {
+            headers: {
+              "Content-Type": "image/png",
+              "Cache-Control": "public, max-age=3600",
+            },
+          });
+        },
+      },
+
+      "/favicon.ico": {
+        GET: async () => {
+          return new Response(Bun.file(resolve(CLIENT_DIR, "favicon.png")), {
+            headers: {
+              "Content-Type": "image/png",
+              "Cache-Control": "public, max-age=3600",
+            },
+          });
+        },
+      },
+
       "/api/health": {
-        GET: () => {
+        GET: async () => {
           const photocraftCli = locatePhotocraftCliBinary();
+          const comfyBaseUrl = (
+            process.env.COMFYUI_BASE_URL ?? "http://127.0.0.1:8188"
+          ).replace(/\/+$/, "");
+          let comfyUiReachable: boolean;
+          try {
+            const probe = await fetch(`${comfyBaseUrl}/system_stats`, {
+              signal: AbortSignal.timeout(1500),
+            });
+            comfyUiReachable = probe.ok;
+          } catch {
+            comfyUiReachable = false;
+          }
           const defaultImageProvider =
             options.defaultImageProvider?.id ??
             (useFakeByDefault ? "fake" : "comfy");
           const defaultDecisionProvider =
             options.defaultDecisionProvider?.id ??
             (useFakeByDefault
-              ? "fake-decision:gemini-decision-2"
-              : "gemini-decision");
+              ? `fake-decision:${defaultDecisionModel}`
+              : defaultDecisionModel === "jev-1.16.0"
+                ? "jev-decision"
+                : "gemini-decision");
           return jsonResponse({
             ok: true,
             service: "guruguru-manga",
@@ -404,12 +482,12 @@ export function startMangaServer(
             providers: {
               useFakeByDefault,
               defaultImageProvider,
-              comfyBaseUrl:
-                process.env.COMFYUI_BASE_URL ?? "http://127.0.0.1:8188",
-              geminiApiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
-              jevApiKeyConfigured: Boolean(
-                process.env.JEV_API_KEY || process.env.TYPESAFE_API_KEY,
-              ),
+              comfyBaseUrl,
+              comfyUiReachable,
+              geminiApiKeyConfigured,
+              jevApiKeyConfigured,
+              openRouterApiKeyConfigured,
+              defaultDecisionModel,
               defaultDecisionProvider,
               fallbackBehavior: useFakeByDefault
                 ? "Automatic fake provider fallback is active (no live API keys or GURUGURU_USE_FAKE_PROVIDERS=1). Override per call with --provider fake|comfy."
@@ -447,8 +525,12 @@ export function startMangaServer(
                 totalCharacters?: number;
                 balloonCount?: number;
                 maxBalloonCharacters?: number;
+                preferredAspect?: "wide" | "tall" | "square" | "any";
                 requiredRole?: "figure";
+                protrusionEdges?: Array<"top" | "right" | "bottom" | "left">;
+                preferDiagonal?: boolean;
               }>;
+              preferDiagonal?: boolean;
               previousLayoutId?: string;
               recentLayoutIds?: string[];
               count?: number;
@@ -474,7 +556,17 @@ export function startMangaServer(
                       ),
                     }
                   : {}),
+                ...(d.preferredAspect
+                  ? { preferredAspect: d.preferredAspect }
+                  : {}),
                 ...(d.requiredRole ? { requiredRole: d.requiredRole } : {}),
+                ...(Array.isArray(d.protrusionEdges) &&
+                d.protrusionEdges.length > 0
+                  ? { protrusionEdges: d.protrusionEdges }
+                  : {}),
+                ...(d.preferDiagonal || body.preferDiagonal
+                  ? { preferDiagonal: true }
+                  : {}),
               }),
             );
             const ctx = {
@@ -562,12 +654,18 @@ export function startMangaServer(
               const orderedPanels = orderPanelsByReadingDirection(
                 preset.layout.panels,
                 preset.layout.readingDirection,
-              ).map((panel, idx) => ({
-                order: idx + 1,
-                panelId: panel.id,
-                bounds: panelBounds(panel.shape),
-                ...(panel.role ? { role: panel.role } : {}),
-              }));
+              ).map((panel, idx) => {
+                const bounds = panelBounds(panel.shape);
+                const w = Math.max(0, bounds[2] - bounds[0]);
+                const h = Math.max(1e-6, bounds[3] - bounds[1]);
+                return {
+                  order: idx + 1,
+                  panelId: panel.id,
+                  bounds,
+                  aspectRatio: Number((w / h).toFixed(3)),
+                  ...(panel.role ? { role: panel.role } : {}),
+                };
+              });
               const hasBleed = preset.layout.panels.some((panel) => {
                 const [x1, y1, x2, y2] = panelBounds(panel.shape);
                 return (
@@ -575,6 +673,7 @@ export function startMangaServer(
                 );
               });
 
+              const features = extractLayoutFeatures(preset.id, preset.layout);
               return {
                 id: preset.id,
                 name: preset.name,
@@ -584,6 +683,7 @@ export function startMangaServer(
                   emphasizedIdx !== null ? emphasizedIdx + 1 : null,
                 figureSlotOrder: descriptor?.figureSlot ?? null,
                 hasBleed,
+                hasDiagonal: features.hasDiagonal,
                 areaProfile,
                 orderedPanels,
                 spec: pageLayoutToSpecV04(preset.layout, {
@@ -733,7 +833,59 @@ export function startMangaServer(
               tag: string | null;
               revisionId: string;
               imagePath: string;
+              providerId: string;
+              appliedReferenceSlotIds: string[];
             }> = [];
+
+            let anchorCastRef: CompiledReferenceEntry | null = null;
+
+            const buildReferencePrompt = (role: ReferenceRole): string => {
+              const customOverride = body.prompt?.trim();
+              if (castDef) {
+                const resolvedCastDesc = resolveCastAppearanceForVariant(
+                  castDef.appearancePrompt,
+                  variantId,
+                );
+                const charDesc = customOverride
+                  ? resolvedCastDesc
+                    ? `${resolvedCastDesc}; ${customOverride}`
+                    : customOverride
+                  : resolvedCastDesc || castDef.name;
+                switch (role) {
+                  case "front_face":
+                    return `single close-up front-facing portrait of character (${charDesc}), neutral clear lighting on plain pure white studio background, Japanese seinen sci-fi manga ink illustration, absolutely no text, no labels, no grid, no multiple views, pure artwork only`;
+                  case "full_body":
+                    return `single full-body standing figure head to toe facing forward (${charDesc}), plain pure white studio background, Japanese seinen sci-fi manga ink illustration, absolutely no text, no labels, no turnaround grid, pure artwork only`;
+                  case "turnaround_front":
+                    return `single full-body standing figure seen directly from the front, head to toe (${charDesc}), plain pure white studio background, Japanese seinen sci-fi manga ink illustration, absolutely no text, no labels, no multiple poses, pure artwork only`;
+                  case "turnaround_side":
+                    return `single full-body standing figure seen from strict 90-degree side profile, head to toe (${charDesc}), plain pure white studio background, Japanese seinen sci-fi manga ink illustration, absolutely no text, no labels, no multiple poses, pure artwork only`;
+                  case "turnaround_back":
+                    return `single full-body standing figure seen directly from behind, rear view head to toe (${charDesc}), plain pure white studio background, Japanese seinen sci-fi manga ink illustration, absolutely no text, no labels, no multiple poses, pure artwork only`;
+                  case "expressions":
+                    return `expressive head-and-shoulders bust portrait showing intense determined expression (${charDesc}), plain pure white studio background, Japanese seinen sci-fi manga ink illustration, absolutely no text, no labels, no captions, pure artwork only`;
+                  default:
+                    return `manga reference illustration of ${charDesc}, plain clean background, absolutely no text, no labels, pure artwork only`;
+                }
+              }
+              if (customOverride) {
+                return `${customOverride}, clean Japanese seinen sci-fi manga illustration, absolutely no text, no typography, no labels, no speech bubbles, pure artwork only`;
+              }
+              return `Japanese seinen sci-fi manga ${role} artwork (${tag ?? "default"}), crisp black ink lineart, absolutely no text, no labels, no speech bubbles, pure artwork only`;
+            };
+
+            const canvasForRole = (role: ReferenceRole) => {
+              if (role === "background_anchor") {
+                return { widthPx: 1024, heightPx: 768 };
+              }
+              if (role === "style" || role === "prop") {
+                return { widthPx: 640, heightPx: 640 };
+              }
+              if (role === "front_face" || role === "expressions") {
+                return { widthPx: 768, heightPx: 768 };
+              }
+              return { widthPx: 768, heightPx: 1024 };
+            };
 
             for (let idx = 0; idx < roles.length; idx += 1) {
               const role = roles[idx]!;
@@ -750,6 +902,7 @@ export function startMangaServer(
               });
               const slot = ensured.slot!;
 
+              const refEntries: CompiledReferenceEntry[] = [];
               let pngBytes: Uint8Array;
               if (providedBytes) {
                 pngBytes = providedBytes;
@@ -760,19 +913,17 @@ export function startMangaServer(
                     : role === "turnaround_side"
                       ? "E"
                       : "S";
-                const promptText =
-                  body.prompt?.trim() ||
-                  (castDef
-                    ? `character reference sheet (${role}, variant=${variantId}): ${castDef.name} (${castDef.appearancePrompt})`
-                    : `manga ${role} reference (${tag ?? "default"})`);
+                const promptText = buildReferencePrompt(role);
+                // Chain only the first view of THIS cast variant into its remaining views (never inject unrelated style scenes!)
+                if (castId && anchorCastRef) {
+                  refEntries.push(anchorCastRef);
+                }
+                const canvas = canvasForRole(role);
                 const artifact = await provider.generatePanelBBox({
                   slotId: slot.id,
                   prompt: promptText,
-                  canvas:
-                    role === "background_anchor"
-                      ? { widthPx: 1024, heightPx: 768 }
-                      : { widthPx: 768, heightPx: 1024 },
-                  references: [],
+                  canvas,
+                  references: refEntries,
                   pawns: castId
                     ? [
                         {
@@ -780,7 +931,12 @@ export function startMangaServer(
                           castId,
                           facing,
                           normalizedBBox: [0.18, 0.08, 0.82, 0.94],
-                          pixelBBox: [138, 82, 630, 962],
+                          pixelBBox: [
+                            Math.round(canvas.widthPx * 0.18),
+                            Math.round(canvas.heightPx * 0.08),
+                            Math.round(canvas.widthPx * 0.82),
+                            Math.round(canvas.heightPx * 0.94),
+                          ],
                         },
                       ]
                     : [],
@@ -821,6 +977,16 @@ export function startMangaServer(
                   status: "approved",
                 },
               });
+              if (castId && !anchorCastRef && rec.revision) {
+                anchorCastRef = {
+                  slotId: slot.id,
+                  revisionId: rec.revision.id,
+                  imagePath,
+                  category: "cast",
+                  castId,
+                  role,
+                };
+              }
               prepared.push({
                 slotId: slot.id,
                 role,
@@ -829,6 +995,8 @@ export function startMangaServer(
                 tag,
                 revisionId: rec.revision!.id,
                 imagePath,
+                providerId: providedBytes ? "uploaded" : provider.id,
+                appliedReferenceSlotIds: refEntries.map((r) => r.slotId),
               });
             }
 
@@ -966,10 +1134,11 @@ export function startMangaServer(
               toneRaw === "grayscale" || toneRaw === "halftone"
                 ? toneRaw
                 : "color";
+            const providerParam = url.searchParams.get("provider") || undefined;
             const pdfBytes = await exportProjectPdfBytes(
               {
                 store,
-                imageProvider: pickImageProvider(),
+                imageProvider: pickImageProvider(providerParam),
                 compositorBinPath,
               },
               {
@@ -1028,7 +1197,44 @@ export function startMangaServer(
               new NotFoundError(`Page "${req.params.pageId}" was not found`),
             );
           }
-          return jsonResponse({ ok: true, page });
+          const storedFaceAvoidZones: Array<{
+            x: number;
+            y: number;
+            width: number;
+            height: number;
+            label?: string;
+          }> = [];
+          for (const panel of page.spec.panels) {
+            if (!panel.slotId) continue;
+            const zones = store.getSetting<
+              Array<{
+                x: number;
+                y: number;
+                width: number;
+                height: number;
+                label?: string;
+              }>
+            >(`panelFaceAvoidZones:${panel.slotId}`);
+            if (Array.isArray(zones)) {
+              storedFaceAvoidZones.push(...zones);
+            }
+          }
+          const sharedBoundaries = detectSharedBoundaries(
+            toEditableNameLayout(specV04ToPageLayout(page.spec)),
+          ).map((b) => ({
+            id: b.id,
+            center: b.center,
+            start: b.start,
+            end: b.end,
+            normal: b.normal,
+            gutterWidth: b.gutterWidth,
+          }));
+          return jsonResponse({
+            ok: true,
+            page,
+            storedFaceAvoidZones,
+            sharedBoundaries,
+          });
         },
       },
 
@@ -1104,10 +1310,11 @@ export function startMangaServer(
               toneRaw === "grayscale" || toneRaw === "halftone"
                 ? toneRaw
                 : "color";
+            const providerParam = url.searchParams.get("provider") || undefined;
             const png = await exportPagePngBytes(
               {
                 store,
-                imageProvider: pickImageProvider(),
+                imageProvider: pickImageProvider(providerParam),
                 compositorBinPath,
               },
               { projectId, pageId, widthPx, toneMode },
@@ -1139,10 +1346,11 @@ export function startMangaServer(
               toneRaw === "grayscale" || toneRaw === "halftone"
                 ? toneRaw
                 : "color";
+            const providerParam = url.searchParams.get("provider") || undefined;
             const exported = await exportPagePsdBytes(
               {
                 store,
-                imageProvider: pickImageProvider(),
+                imageProvider: pickImageProvider(providerParam),
                 compositorBinPath,
               },
               {
@@ -1178,7 +1386,7 @@ export function startMangaServer(
               baseSeed?: number;
               useFakeDecision?: boolean;
             };
-            const primaryModel = body.decisionModel ?? "gemini-decision-2";
+            const primaryModel = body.decisionModel ?? defaultDecisionModel;
             const secondaryModel =
               body.secondaryDecisionModel ??
               (primaryModel === "gemini-decision-2"
@@ -1237,7 +1445,7 @@ export function startMangaServer(
             const maskBytes = Uint8Array.from(
               Buffer.from(body.maskPngBase64, "base64"),
             );
-            const model = body.decisionModel ?? "gemini-decision-2";
+            const model = body.decisionModel ?? defaultDecisionModel;
             const { primary } = pickDecisionProviders(model);
             const result = await runHumanRescueMaskInpaint(
               {
@@ -1301,8 +1509,28 @@ export function startMangaServer(
     },
 
     async fetch(req) {
-      // Serve project-scoped static image assets safely: /api/projects/:projectId/assets/<relPath>
+      // Serve self-hosted client fonts safely: /fonts/<file>.woff2
       const url = new URL(req.url);
+      const fontMatch = url.pathname.match(
+        /^\/fonts\/([a-zA-Z0-9._-]+\.woff2)$/,
+      );
+      if (req.method === "GET" && fontMatch) {
+        const fontFile = fontMatch[1]!;
+        if (!fontFile.includes("..")) {
+          const fontsRoot = resolve(CLIENT_DIR, "fonts");
+          const fontPath = resolve(fontsRoot, fontFile);
+          if (fontPath.startsWith(fontsRoot) && existsSync(fontPath)) {
+            return new Response(Bun.file(fontPath), {
+              headers: {
+                "Content-Type": "font/woff2",
+                "Cache-Control": "public, max-age=31536000, immutable",
+              },
+            });
+          }
+        }
+        return errorResponse(new NotFoundError("Font not found"));
+      }
+      // Serve project-scoped static image assets safely: /api/projects/:projectId/assets/<relPath>
       const match = url.pathname.match(
         /^\/api\/projects\/([^/]+)\/assets\/(.+)$/,
       );

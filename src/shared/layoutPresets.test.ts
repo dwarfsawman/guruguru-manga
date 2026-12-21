@@ -53,6 +53,8 @@ test("script manga layout candidates cover every panel count from one through si
     "builtin:five-side-hero-right",
     "builtin:five-dense-top",
     "builtin:five-bleed-hero-top",
+    "builtin:five-diagonal-rush",
+    "builtin:five-asymmetric-insert",
   ]);
   assert.deepEqual(scriptMangaLayoutCandidates(6), [
     "builtin:six-panel",
@@ -60,6 +62,7 @@ test("script manga layout candidates cover every panel count from one through si
     "builtin:six-hero-top",
     "builtin:six-hero-bottom",
     "builtin:six-vertical-hero-right",
+    "builtin:six-diagonal-barrage",
   ]);
   assert.deepEqual(scriptMangaLayoutCandidates(0), []);
   assert.deepEqual(scriptMangaLayoutCandidates(7), []);
@@ -193,6 +196,18 @@ test("layoutAreaProfile: 全プリセットの reading-order 面積比スナッ�
     "builtin:six-hero-bottom": [0.1389, 0.1389, 0.0956, 0.0956, 0.0956, 0.4355],
     "builtin:six-vertical-hero-right": [
       0.5044, 0.0991, 0.0991, 0.0991, 0.0991, 0.0991,
+    ],
+    // 斜め・非対称・インサート自由コマ割りプリセット群（2〜6コマ）
+    "builtin:two-diagonal-clash": [0.4878, 0.5122],
+    "builtin:three-bleed-diagonal-hero": [0.6388, 0.1949, 0.1662],
+    "builtin:three-slit-insert": [0.2709, 0.2245, 0.5046],
+    "builtin:four-diagonal-action": [0.1269, 0.1473, 0.2998, 0.426],
+    "builtin:four-bleed-diagonal-climax": [0.5397, 0.1306, 0.1206, 0.209],
+    "builtin:four-insert-focus": [0.1877, 0.1056, 0.2298, 0.4768],
+    "builtin:five-diagonal-rush": [0.1272, 0.1413, 0.1758, 0.1464, 0.4093],
+    "builtin:five-asymmetric-insert": [0.3727, 0.1958, 0.0845, 0.1537, 0.1933],
+    "builtin:six-diagonal-barrage": [
+      0.1182, 0.1604, 0.2011, 0.1395, 0.163, 0.2178,
     ],
   };
   for (const template of LAYOUT_PRESETS) {

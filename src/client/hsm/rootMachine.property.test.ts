@@ -388,4 +388,117 @@ describe("ADR-003 Pure Root HSM Mediator property-based tests (fast-check)", () 
       { numRuns: 50 },
     );
   });
+
+  test("On-page critique pin gesture buffers SSE during Ready.PlacingPin and produces point or region draft", () => {
+    const base = makeReadyState();
+    const panelId = base.committedPage!.spec.panels[0]!.id;
+
+    // 1. Start dragging a region box on the manga page
+    const s1 = transitionRootHsm(base, {
+      type: "PIN_GESTURE_START",
+      pageId: "page_1",
+      panelId,
+      point: [0.2, 0.2],
+    });
+    expect(s1.nextState.phase).toBe("Ready.PlacingPin");
+
+    // Mid-gesture SSE must be buffered, never clobbering activePinGesture
+    const sSse = transitionRootHsm(s1.nextState, {
+      type: "SSE_EVENT_RECEIVED",
+      event: {
+        eventId: "ev_pin_mid",
+        projectId: "proj_1",
+        pageId: "page_1",
+        version: 2,
+        actor: "agent",
+        commandType: "upsert-sfx",
+        timestamp: "2026-12-20T00:01:00.000Z",
+      },
+    });
+    expect(sSse.nextState.pendingSseEvents).toHaveLength(1);
+    expect(sSse.effects).toHaveLength(0);
+
+    const s2 = transitionRootHsm(sSse.nextState, {
+      type: "PIN_GESTURE_MOVE",
+      pageId: "page_1",
+      point: [0.45, 0.5],
+    });
+    const s3 = transitionRootHsm(s2.nextState, {
+      type: "PIN_GESTURE_END",
+      pageId: "page_1",
+    });
+    expect(s3.nextState.phase).toBe("Ready.Idle");
+    expect(s3.nextState.pinDraft?.mode).toBe("create");
+    expect(s3.nextState.pinDraft?.region).toEqual([0.2, 0.2, 0.45, 0.5]);
+    expect(s3.nextState.pinDraft?.position).toEqual([0.325, 0.35]);
+    // Buffered SSE drained after gesture end
+    expect(s3.effects.some((e) => e.type === "FETCH_PROJECT_SNAPSHOT")).toBe(
+      true,
+    );
+
+    // 2. Type annotation text & target noun, then commit
+    const s4 = transitionRootHsm(s3.nextState, {
+      type: "UPDATE_PIN_DRAFT",
+      instruction: "右手の指を修正",
+      targetNoun: "hand",
+    });
+    const s5 = transitionRootHsm(s4.nextState, { type: "COMMIT_PIN_DRAFT" });
+    expect(s5.nextState.phase).toBe("Ready.SavingCommand");
+    expect(s5.effects).toHaveLength(1);
+    const post = s5.effects[0]!;
+    expect(post.type).toBe("POST_COMMAND");
+    if (post.type === "POST_COMMAND") {
+      expect(post.envelope.command.type).toBe("add-feedback-pin");
+      if (post.envelope.command.type === "add-feedback-pin") {
+        expect(post.envelope.command.pin.region).toEqual([0.2, 0.2, 0.45, 0.5]);
+        expect(post.envelope.command.pin.instruction).toBe("右手の指を修正");
+      }
+    }
+  });
+
+  test("STEP_PAGE / FIRST_PAGE / LAST_PAGE and REORDER_PAGES obey bounds and emit commands cleanly", () => {
+    const snap = makeBaseSnapshot();
+    const p2: PageRecord = {
+      ...snap.pages[0]!,
+      id: "page_2",
+      pageNumber: 2,
+    };
+    const p3: PageRecord = {
+      ...snap.pages[0]!,
+      id: "page_3",
+      pageNumber: 3,
+    };
+    const multiSnap: ProjectSnapshot = {
+      ...snap,
+      pages: [snap.pages[0]!, p2, p3],
+    };
+    const ready = transitionRootHsm(createInitialRootHsmState(), {
+      type: "SNAPSHOT_LOADED",
+      snapshot: multiSnap,
+    }).nextState;
+
+    const next1 = transitionRootHsm(ready, {
+      type: "STEP_PAGE",
+      delta: 1,
+    }).nextState;
+    expect(next1.activePageId).toBe("page_2");
+
+    const last = transitionRootHsm(next1, { type: "LAST_PAGE" }).nextState;
+    expect(last.activePageId).toBe("page_3");
+
+    // Stepping past last page is a no-op
+    const pastLast = transitionRootHsm(last, { type: "STEP_PAGE", delta: 1 });
+    expect(pastLast.nextState.activePageId).toBe("page_3");
+
+    const first = transitionRootHsm(last, { type: "FIRST_PAGE" }).nextState;
+    expect(first.activePageId).toBe("page_1");
+
+    // Reorder emits reorder-pages command
+    const reordered = transitionRootHsm(first, {
+      type: "REORDER_PAGES",
+      orderedPageIds: ["page_3", "page_1", "page_2"],
+    });
+    expect(reordered.nextState.phase).toBe("Ready.SavingCommand");
+    expect(reordered.effects[0]?.type).toBe("POST_COMMAND");
+  });
 });

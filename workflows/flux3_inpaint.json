@@ -2,7 +2,7 @@
   "1": {
     "class_type": "UNETLoader",
     "inputs": {
-      "unet_name": "flux3_klein_sd_int8_convrot.safetensors",
+      "unet_name": "flux3-image-klein-int8-convrot.safetensors",
       "weight_dtype": "default"
     }
   },
@@ -10,13 +10,13 @@
     "class_type": "CLIPLoader",
     "inputs": {
       "clip_name": "qwen3vl_4b_int8_convrot.safetensors",
-      "type": "flux2"
+      "type": "flux3"
     }
   },
   "3": {
     "class_type": "VAELoader",
     "inputs": {
-      "vae_name": "flux2_vae.safetensors"
+      "vae_name": "flux2-vae.safetensors"
     }
   },
   "4": {
@@ -33,41 +33,47 @@
     }
   },
   "6": {
-    "class_type": "CLIPTextEncodeFlux",
+    "class_type": "CLIPTextEncode",
     "inputs": {
       "clip": ["2", 0],
-      "clip_l": "",
-      "t5xxl": "",
-      "guidance": 3.5
+      "text": ""
     }
   },
   "7": {
-    "class_type": "CLIPTextEncodeFlux",
+    "class_type": "CLIPTextEncode",
     "inputs": {
       "clip": ["2", 0],
-      "clip_l": "",
-      "t5xxl": "",
-      "guidance": 3.5
+      "text": ""
     }
   },
   "8": {
-    "class_type": "InpaintModelConditioning",
+    "class_type": "VAEEncode",
     "inputs": {
-      "positive": ["6", 0],
-      "negative": ["7", 0],
-      "vae": ["3", 0],
       "pixels": ["4", 0],
-      "mask": ["5", 0],
-      "noise_mask": true
+      "vae": ["3", 0]
+    }
+  },
+  "12": {
+    "class_type": "ReferenceLatent",
+    "inputs": {
+      "conditioning": ["6", 0],
+      "latent": ["8", 0]
+    }
+  },
+  "13": {
+    "class_type": "SetLatentNoiseMask",
+    "inputs": {
+      "samples": ["8", 0],
+      "mask": ["5", 0]
     }
   },
   "9": {
     "class_type": "KSampler",
     "inputs": {
       "model": ["1", 0],
-      "positive": ["8", 0],
-      "negative": ["8", 1],
-      "latent_image": ["8", 2],
+      "positive": ["12", 0],
+      "negative": ["7", 0],
+      "latent_image": ["13", 0],
       "seed": 1,
       "steps": 16,
       "cfg": 1.0,

@@ -219,12 +219,33 @@ export function selectBestRevisionOnBudgetExhausted(
 
 // --- ADR-006 キャスト Tier 別ゲート & StorySection 10枚参照コンパイラ ---
 
+export type CastBalloonStylePreference =
+  | "normal"
+  | "thought"
+  | "shout"
+  | "telecom"
+  | "machine"
+  | "vo"
+  | "caption"
+  | "monitor";
+
+export interface CastVoiceProfile {
+  /** 通常発話時に既定適用する吹き出しスタイル（例: AI は "machine"、人間は "normal"）。 */
+  balloonStyle?: CastBalloonStylePreference;
+  /** 無線・通信発話時に適用するスタイル。 */
+  telecomStyle?: "telecom" | "machine" | "normal";
+  /** 既定の書字方向（システム/HUD 系キャスト等）。 */
+  writingMode?: "vertical-rl" | "horizontal-tb";
+}
+
 export interface CastDefinition {
   id: string;
   name: string;
   tier: CastTier;
   /** mob を含む全キャストの構造化外見テキスト記述。 */
   appearancePrompt: string;
+  /** 話者ごとの吹き出しスタイル・書字方向の一貫性プロファイル（任意）。 */
+  voiceProfile?: CastVoiceProfile;
 }
 
 export interface CastGateIssue {
@@ -305,6 +326,14 @@ export function validateCastTierGate(
 
 export type PanelBackgroundMode = "scene" | "effect" | "blank";
 
+export interface PropSpec {
+  name?: string;
+  /** 物理サイズ基準（例: "palm-sized 8cm cube", "2m sport motorcycle"）。 */
+  scaleNote?: string;
+  /** 同一コマ内での増殖を禁止する単一オブジェクトか（既定 true）。 */
+  unique?: boolean;
+}
+
 export interface StorySectionMemory {
   id: string;
   projectId: string;
@@ -317,6 +346,10 @@ export interface StorySectionMemory {
   backgroundAnchors: Record<string, string>;
   /** 重要小道具の ReferenceSlot.id（最大 2 点）。 */
   propSlotIds: string[];
+  /** slotId または tag -> 小道具の物理サイズ基準・単一性制約。 */
+  propSpecs?: Record<string, PropSpec>;
+  /** castId -> セクション全体で維持するダメージ・衣装破損・状態メモ。 */
+  castConditions?: Record<string, string>;
   /** 画風基準の ReferenceSlot.id（最大 1 点）。 */
   styleSlotId: string | null;
 }
@@ -327,6 +360,7 @@ export interface CompiledReferenceEntry {
   imagePath: string;
   category: "cast" | "background" | "prop" | "style";
   castId?: string;
+  tag?: string | null;
   role: ReferenceRole;
 }
 
@@ -348,6 +382,8 @@ export function compileStorySectionReferences(input: {
   castById: ReadonlyMap<string, CastDefinition>;
   backgroundMode: PanelBackgroundMode;
   viewTag?: string;
+  /** コマ単位の明示小道具スコープ（slotId または tag）。空配列で小道具参照を明示除外、undefined で section.propSlotIds へフォールバック。 */
+  activePropIds?: readonly string[];
   availableReferences: readonly ActiveReferenceAsset[];
 }): CompiledReferenceEntry[] {
   const compiled: CompiledReferenceEntry[] = [];
@@ -420,20 +456,46 @@ export function compileStorySectionReferences(input: {
     }
   }
 
-  // 3. 重要小道具（最大2枚）
-  for (const propSlotId of input.section.propSlotIds.slice(
-    0,
-    MAX_PROP_REFERENCES_PER_PANEL,
-  )) {
-    const propRef = bySlotId.get(propSlotId);
-    if (propRef) {
-      compiled.push({
-        slotId: propRef.slot.id,
-        revisionId: propRef.activeRevision.id,
-        imagePath: propRef.activeRevision.imagePath,
-        category: "prop",
-        role: propRef.slot.role,
-      });
+  // 3. 重要小道具（最大2枚: コマ明示スコープがあればそれを優先、無ければ section.propSlotIds）
+  if (input.activePropIds !== undefined) {
+    const seenPropSlots = new Set<string>();
+    for (const idOrTag of input.activePropIds) {
+      if (seenPropSlots.size >= MAX_PROP_REFERENCES_PER_PANEL) break;
+      const direct = bySlotId.get(idOrTag);
+      const propRef =
+        direct && direct.slot.role === "prop"
+          ? direct
+          : input.availableReferences.find(
+              (ref) => ref.slot.role === "prop" && ref.slot.tag === idOrTag,
+            );
+      if (propRef && !seenPropSlots.has(propRef.slot.id)) {
+        seenPropSlots.add(propRef.slot.id);
+        compiled.push({
+          slotId: propRef.slot.id,
+          revisionId: propRef.activeRevision.id,
+          imagePath: propRef.activeRevision.imagePath,
+          category: "prop",
+          tag: propRef.slot.tag,
+          role: propRef.slot.role,
+        });
+      }
+    }
+  } else {
+    for (const propSlotId of input.section.propSlotIds.slice(
+      0,
+      MAX_PROP_REFERENCES_PER_PANEL,
+    )) {
+      const propRef = bySlotId.get(propSlotId);
+      if (propRef) {
+        compiled.push({
+          slotId: propRef.slot.id,
+          revisionId: propRef.activeRevision.id,
+          imagePath: propRef.activeRevision.imagePath,
+          category: "prop",
+          tag: propRef.slot.tag,
+          role: propRef.slot.role,
+        });
+      }
     }
   }
 

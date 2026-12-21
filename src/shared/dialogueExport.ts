@@ -17,6 +17,7 @@ export interface OrderedDialogueItem {
   panelOrder: number | null;
   balloonId: string;
   speakerCastId: string | null;
+  speakerLabel: string | null;
   rawText: string;
   plainText: string;
   writingMode: SpecBalloonV04["writingMode"];
@@ -103,6 +104,7 @@ export function extractOrderedPageDialogues(
         : null,
     balloonId: balloon.id,
     speakerCastId: balloon.speakerCastId ?? null,
+    speakerLabel: balloon.speakerLabel ?? null,
     rawText: balloon.text,
     plainText: stripRubyAnnotations(balloon.text),
     writingMode: balloon.writingMode,
@@ -134,7 +136,8 @@ export function formatDialogueReadingOrderTxt(
       for (const item of section.items) {
         const panelTag =
           item.panelOrder !== null ? `[Panel ${item.panelOrder}]` : "[Page]";
-        const speakerTag = item.speakerCastId ? `${item.speakerCastId}: ` : "";
+        const speakerName = item.speakerLabel ?? item.speakerCastId;
+        const speakerTag = speakerName ? `${speakerName}: ` : "";
         const normalized = item.plainText.replace(/\r?\n/g, " / ");
         lines.push(`${item.order}. ${panelTag} ${speakerTag}${normalized}`);
       }
