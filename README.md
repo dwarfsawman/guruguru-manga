@@ -1,4 +1,4 @@
-t# guruguru-manga
+# guruguru-manga
 
 エージェント主導の漫画ネーム・作画生成と、**PhotoCraft / 標準PSD互換ツール**での最終仕上げに特化した **Bun 1.5 純正** 漫画制作基盤です。
 
@@ -32,3 +32,9 @@ bun run fmt:check  # Bun 1.5 内蔵 Formatter チェック
 - `src/client/` — フレームワークレス TypeScript UI（Passive View ＋ Chain of Responsibility ＋ 純粋関数 Root HSM Mediator ＋ SSE ペンディングキュー ＋ `fast-check` テスト）
 - `src/server/` — ハイブリッド `bun:sqlite` ストア、CAS 楽観ロック CommandEngine、`Bun.serve({ routes })` サーバー、`ComfyImageProvider`、プラガブル `DecisionProvider`（`gemini-decision-2` / `jev-1.16.0` / `--compare`）、`SAM3` 自動修復ループ、5 層 PSD / PNG / PDF / セリフ `.txt`・`.json` エクスポート
 - `src/cli/agentCli.ts` — 共通 Command API クライアント CLI（`bun compile --trim` 単一実行ファイル化対応）
+
+## License
+
+This project is released into the public domain under [The Unlicense](LICENSE).
+
+Bundled IBM Plex fonts in `src/client/fonts/` are licensed under the [SIL Open Font License, Version 1.1](src/client/fonts/OFL.txt).
