@@ -98,6 +98,7 @@ export interface MangaServerOptions extends MangaStoreOptions {
   defaultDecisionProvider?: DecisionProvider;
   secondaryDecisionProvider?: DecisionProvider;
   useFakeProviders?: boolean;
+  sseHeartbeatMs?: number;
 }
 
 export interface RunningMangaServer {
@@ -283,6 +284,7 @@ export function startMangaServer(
   const port = options.port ?? Number(process.env.PORT ?? 5180);
   const development =
     options.development ?? process.env.NODE_ENV !== "production";
+  const sseHeartbeatMs = Math.max(10, options.sseHeartbeatMs ?? 15_000);
   const compositorBinPath = resolveCompositorBinary(options.compositorBinPath);
   const geminiApiKeyConfigured = Boolean(process.env.GEMINI_API_KEY);
   const jevApiKeyConfigured = Boolean(
@@ -365,10 +367,14 @@ export function startMangaServer(
     return map;
   };
 
+  let activeServer: Bun.Server<undefined> | null = null;
+  const activeSseCleanups = new Set<() => void>();
+
   const server = Bun.serve({
     hostname,
     port,
     development,
+    idleTimeout: 255,
     routes: {
       "/": {
         GET: async () => {
@@ -1061,25 +1067,51 @@ export function startMangaServer(
               new NotFoundError(`Project "${projectId}" was not found`),
             );
           }
+          activeServer?.timeout(req, 0);
           let unsubscribe: (() => void) | null = null;
+          let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+          let cleanedUp = false;
+          const cleanup = () => {
+            if (cleanedUp) return;
+            cleanedUp = true;
+            activeSseCleanups.delete(cleanup);
+            if (heartbeatTimer) {
+              clearInterval(heartbeatTimer);
+              heartbeatTimer = null;
+            }
+            unsubscribe?.();
+            unsubscribe = null;
+          };
           const encoder = new TextEncoder();
           const stream = new ReadableStream<Uint8Array>({
             start(controller) {
+              activeSseCleanups.add(cleanup);
               controller.enqueue(
                 encoder.encode(
                   `event: connected\ndata: ${JSON.stringify({ projectId })}\n\n`,
                 ),
               );
               unsubscribe = engine.subscribeProjectEvents(projectId, (ev) => {
-                controller.enqueue(
-                  encoder.encode(
-                    `id: ${ev.eventId}\nevent: command\ndata: ${JSON.stringify(ev)}\n\n`,
-                  ),
-                );
+                try {
+                  controller.enqueue(
+                    encoder.encode(
+                      `id: ${ev.eventId}\nevent: command\ndata: ${JSON.stringify(ev)}\n\n`,
+                    ),
+                  );
+                } catch {
+                  cleanup();
+                }
               });
+              heartbeatTimer = setInterval(() => {
+                try {
+                  controller.enqueue(encoder.encode(": keepalive\n\n"));
+                } catch {
+                  cleanup();
+                }
+              }, sseHeartbeatMs);
+              heartbeatTimer.unref?.();
               req.signal.addEventListener("abort", () => {
-                unsubscribe?.();
-                unsubscribe = null;
+                cleanup();
                 try {
                   controller.close();
                 } catch {
@@ -1088,8 +1120,7 @@ export function startMangaServer(
               });
             },
             cancel() {
-              unsubscribe?.();
-              unsubscribe = null;
+              cleanup();
             },
           });
           return new Response(stream, {
@@ -1606,6 +1637,7 @@ export function startMangaServer(
     },
   });
 
+  activeServer = server;
   const baseUrl = `http://${server.hostname}:${server.port}`;
 
   return {
@@ -1614,6 +1646,9 @@ export function startMangaServer(
     engine,
     baseUrl,
     async stop(closeActiveConnections = true) {
+      for (const cleanup of [...activeSseCleanups]) {
+        cleanup();
+      }
       await server.stop(closeActiveConnections);
       configureFontScanner({});
       store.close();

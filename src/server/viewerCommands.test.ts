@@ -294,7 +294,81 @@ describe("Viewer Command API extensions (insert, reorder, delete, critique pin C
       expect(Array.from(icoBytes.slice(0, 4))).toEqual([
         0x89, 0x50, 0x4e, 0x47,
       ]);
+
+      const cssRes = await fetch(`${running.baseUrl}/assets/styles.css`);
+      expect(cssRes.status).toBe(200);
+      const cssText = await cssRes.text();
+      const railInsertBlock = cssText.match(
+        /\.gm-rail-insert\s*\{[^}]*\}/,
+      )?.[0];
+      expect(railInsertBlock).toBeDefined();
+      expect(railInsertBlock).not.toMatch(/transition:[^;]*height/);
+      const railInsertHoverBlock = cssText.match(
+        /\.gm-rail-insert:hover,\s*\.gm-rail-insert:focus-visible\s*\{[^}]*\}/,
+      )?.[0];
+      expect(railInsertHoverBlock).toBeDefined();
+      expect(railInsertHoverBlock).not.toMatch(/\bheight\s*:/);
+      const filmstripListBlock = cssText.match(
+        /\.gm-filmstrip-list\s*\{[^}]*\}/,
+      )?.[0];
+      expect(filmstripListBlock).toContain("scrollbar-gutter: stable;");
+      expect(filmstripListBlock).toContain("overflow-anchor: none;");
     } finally {
+      await running.stop(true);
+    }
+  });
+
+  test("SSE endpoint emits periodic keepalive comments without premature idle disconnect", async () => {
+    const running = startMangaServer({
+      port: 0,
+      dbPath: ":memory:",
+      dataDir: createTempDir(),
+      useFakeProviders: true,
+      sseHeartbeatMs: 30,
+    });
+    const ac = new AbortController();
+    const safetyTimer = setTimeout(() => ac.abort(), 3000);
+    try {
+      running.engine.execute({
+        actor: "human",
+        command: {
+          type: "create-project",
+          projectId: "sse_proj",
+          title: "SSE Keepalive Book",
+          readingDirection: "rtl",
+          aspectRatio: [182, 257],
+          fountainSource: "",
+          casts: [],
+        },
+      });
+
+      const res = await fetch(
+        `${running.baseUrl}/api/projects/sse_proj/events`,
+        { signal: ac.signal },
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("text/event-stream");
+      expect(res.body).not.toBeNull();
+
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let received = "";
+      let keepaliveCount = 0;
+
+      while (keepaliveCount < 2) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        received += decoder.decode(chunk.value, { stream: true });
+        keepaliveCount = (received.match(/: keepalive\n\n/g) ?? []).length;
+      }
+
+      expect(received).toContain("event: connected");
+      expect(keepaliveCount).toBeGreaterThanOrEqual(2);
+
+      ac.abort();
+      await reader.cancel().catch(() => {});
+    } finally {
+      clearTimeout(safetyTimer);
       await running.stop(true);
     }
   });

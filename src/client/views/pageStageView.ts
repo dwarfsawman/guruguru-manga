@@ -486,11 +486,13 @@ export class PageStageView implements PassiveView<PageStageParams> {
 
     this.currentPageHeight = page.spec.page.height;
     this.svg.setAttribute("viewBox", `0 0 1 ${this.currentPageHeight}`);
-    this.svg.append(
-      this.panelLayer.el,
-      this.pawnLayer.el,
-      this.balloonLayer.el,
-    );
+    if (this.panelLayer.el.parentNode !== this.svg) {
+      this.svg.append(
+        this.panelLayer.el,
+        this.pawnLayer.el,
+        this.balloonLayer.el,
+      );
+    }
 
     this.panelLayer.update({
       spec: page.spec,

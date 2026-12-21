@@ -111,6 +111,10 @@ export class ToolbarView implements PassiveView<ToolbarViewParams> {
   private readonly newProjectBar: HTMLDivElement;
   private readonly newProjectInput: HTMLInputElement;
   private readonly noticeBar: HTMLDivElement;
+  private lastProjectOptionsKey = "";
+  private lastPageOptionsKey = "";
+  private lastExportKey = "";
+  private lastPinLabel = "";
 
   constructor(private readonly emit: CorHandler<ToolbarEvent>) {
     this.el = createHtmlEl("header", { class: "gm-toolbar" });
@@ -391,12 +395,19 @@ export class ToolbarView implements PassiveView<ToolbarViewParams> {
   }
 
   update(params: ToolbarViewParams): void {
-    this.projectSelect.innerHTML = "";
-    for (const proj of params.projects) {
-      const opt = createHtmlEl("option", { value: proj.id }, proj.title);
-      opt.selected = proj.id === params.activeProjectId;
-      this.projectSelect.appendChild(opt);
+    const projectOptionsKey = params.projects
+      .map((proj) => `${proj.id}:${proj.title}`)
+      .join("|");
+    if (projectOptionsKey !== this.lastProjectOptionsKey) {
+      this.projectSelect.innerHTML = "";
+      for (const proj of params.projects) {
+        const opt = createHtmlEl("option", { value: proj.id }, proj.title);
+        opt.selected = proj.id === params.activeProjectId;
+        this.projectSelect.appendChild(opt);
+      }
+      this.lastProjectOptionsKey = projectOptionsKey;
     }
+    this.projectSelect.value = params.activeProjectId ?? "";
 
     for (const [view, btn] of this.viewButtons) {
       const isActive = view === params.workspaceView;
@@ -421,16 +432,23 @@ export class ToolbarView implements PassiveView<ToolbarViewParams> {
     this.insertPageBtn.disabled =
       params.phase !== "Ready.Idle" || !params.activeProjectId;
 
-    this.pageSelect.innerHTML = "";
-    for (const page of params.pages) {
-      const opt = createHtmlEl(
-        "option",
-        { value: page.id },
-        `P${page.pageNumber} (${page.id}) v${page.version}`,
-      );
-      opt.selected = page.id === params.activePageId;
-      this.pageSelect.appendChild(opt);
+    const pageOptionsKey = params.pages
+      .map((page) => `${page.id}:${page.pageNumber}:${page.version}`)
+      .join("|");
+    if (pageOptionsKey !== this.lastPageOptionsKey) {
+      this.pageSelect.innerHTML = "";
+      for (const page of params.pages) {
+        const opt = createHtmlEl(
+          "option",
+          { value: page.id },
+          `P${page.pageNumber} (${page.id}) v${page.version}`,
+        );
+        opt.selected = page.id === params.activePageId;
+        this.pageSelect.appendChild(opt);
+      }
+      this.lastPageOptionsKey = pageOptionsKey;
     }
+    this.pageSelect.value = params.activePageId ?? "";
 
     this.secondaryRow.style.display =
       params.workspaceView === "stage" ? "flex" : "none";
@@ -444,7 +462,10 @@ export class ToolbarView implements PassiveView<ToolbarViewParams> {
           params.activePageUnresolvedPins > 0
             ? `注釈ピン (${params.activePageUnresolvedPins})`
             : "注釈ピン (C)";
-        btn.innerHTML = `${iconPin()}<span>${pinLabel}</span>`;
+        if (pinLabel !== this.lastPinLabel) {
+          this.lastPinLabel = pinLabel;
+          btn.innerHTML = `${iconPin()}<span>${pinLabel}</span>`;
+        }
       }
     }
 
@@ -472,32 +493,36 @@ export class ToolbarView implements PassiveView<ToolbarViewParams> {
       requestAnimationFrame(() => this.newProjectInput.focus());
     }
 
-    this.exportLinks.innerHTML = "";
-    if (params.activeProjectId && params.activePageId) {
-      const p = encodeURIComponent(params.activeProjectId);
-      const pg = encodeURIComponent(params.activePageId);
-      const links: Array<[string, string]> = [
-        ["PSD 350", `/api/projects/${p}/pages/${pg}/export.psd?dpi=350`],
-        ["PSD 600", `/api/projects/${p}/pages/${pg}/export.psd?dpi=600`],
-        ["PNG", `/api/projects/${p}/pages/${pg}/export.png`],
-        ["PDF", `/api/projects/${p}/export.pdf`],
-        ["台詞TXT", `/api/projects/${p}/export/dialogue.txt`],
-        ["JSON", `/api/projects/${p}/export/dialogue.json`],
-        ["ZIP", `/api/projects/${p}/archive.zip`],
-      ];
-      for (const [label, href] of links) {
-        const a = createHtmlEl("a", {
-          class: "gm-link-btn gm-btn-xs",
-          href,
-          target: "_blank",
-          rel: "noopener",
-        });
-        if (label === "PNG" || label === "PDF") {
-          a.innerHTML = `${iconDownload()}<span>${label}</span>`;
-        } else {
-          a.textContent = label;
+    const exportKey = `${params.activeProjectId ?? ""}:${params.activePageId ?? ""}`;
+    if (exportKey !== this.lastExportKey) {
+      this.lastExportKey = exportKey;
+      this.exportLinks.innerHTML = "";
+      if (params.activeProjectId && params.activePageId) {
+        const p = encodeURIComponent(params.activeProjectId);
+        const pg = encodeURIComponent(params.activePageId);
+        const links: Array<[string, string]> = [
+          ["PSD 350", `/api/projects/${p}/pages/${pg}/export.psd?dpi=350`],
+          ["PSD 600", `/api/projects/${p}/pages/${pg}/export.psd?dpi=600`],
+          ["PNG", `/api/projects/${p}/pages/${pg}/export.png`],
+          ["PDF", `/api/projects/${p}/export.pdf`],
+          ["台詞TXT", `/api/projects/${p}/export/dialogue.txt`],
+          ["JSON", `/api/projects/${p}/export/dialogue.json`],
+          ["ZIP", `/api/projects/${p}/archive.zip`],
+        ];
+        for (const [label, href] of links) {
+          const a = createHtmlEl("a", {
+            class: "gm-link-btn gm-btn-xs",
+            href,
+            target: "_blank",
+            rel: "noopener",
+          });
+          if (label === "PNG" || label === "PDF") {
+            a.innerHTML = `${iconDownload()}<span>${label}</span>`;
+          } else {
+            a.textContent = label;
+          }
+          this.exportLinks.appendChild(a);
         }
-        this.exportLinks.appendChild(a);
       }
     }
 

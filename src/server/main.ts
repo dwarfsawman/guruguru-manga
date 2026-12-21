@@ -1,4 +1,12 @@
-import { startMangaServer } from "./server";
+import { type RunningMangaServer, startMangaServer } from "./server";
+
+declare global {
+  var __guruguruMangaRunningServer: RunningMangaServer | undefined;
+}
+
+if (globalThis.__guruguruMangaRunningServer) {
+  await globalThis.__guruguruMangaRunningServer.stop(true);
+}
 
 const running = startMangaServer({
   port: Number(process.env.PORT ?? 5180),
@@ -8,9 +16,14 @@ const running = startMangaServer({
   development: process.env.NODE_ENV !== "production",
 });
 
+globalThis.__guruguruMangaRunningServer = running;
+
 console.log(`guruguru-manga server listening on ${running.baseUrl}`);
 
 const shutdown = async () => {
+  if (globalThis.__guruguruMangaRunningServer === running) {
+    globalThis.__guruguruMangaRunningServer = undefined;
+  }
   await running.stop(true);
   process.exit(0);
 };

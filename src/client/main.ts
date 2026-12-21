@@ -37,7 +37,7 @@ function mountApp(): void {
     const result = transitionRootHsm(state, event);
     state = result.nextState;
     if (result.viewPatches.length > 0) {
-      rootView.update({ state });
+      rootView.update({ state, patches: result.viewPatches });
     }
     for (const effect of result.effects) {
       void runEffect(effect);

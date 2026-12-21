@@ -6,7 +6,11 @@
  */
 import type { CorHandler } from "../core/cor";
 import { createHtmlEl, type PassiveView } from "../core/passiveView";
-import type { RootHsmEvent, RootHsmState } from "../hsm/rootMachine";
+import type {
+  RootHsmEvent,
+  RootHsmState,
+  RootViewPatch,
+} from "../hsm/rootMachine";
 import type { ProjectSnapshot } from "../../shared/commands";
 import {
   buildProjectScriptIndex,
@@ -22,6 +26,31 @@ import { ToolbarView, type ToolbarEvent } from "./toolbarView";
 
 export interface RootViewParams {
   state: RootHsmState;
+  patches?: readonly RootViewPatch[];
+}
+
+export function isToolbarOnlyFastPath(args: {
+  patches: readonly RootViewPatch[] | undefined;
+  prevPhase: RootHsmState["phase"] | null;
+  nextPhase: RootHsmState["phase"];
+  prevWorkspaceView: RootHsmState["workspaceView"] | null;
+  nextWorkspaceView: RootHsmState["workspaceView"];
+  prevFilmstripOpen: boolean | null;
+  nextFilmstripOpen: boolean;
+}): boolean {
+  if (!args.patches || args.patches.length === 0) {
+    return false;
+  }
+  if (
+    args.prevPhase !== args.nextPhase ||
+    args.prevWorkspaceView !== args.nextWorkspaceView ||
+    args.prevFilmstripOpen !== args.nextFilmstripOpen
+  ) {
+    return false;
+  }
+  return args.patches.every(
+    (patch) => patch.target === "toolbar" || patch.target === "notice",
+  );
 }
 
 function buildImageUrlMaps(state: RootHsmState): {
@@ -65,6 +94,9 @@ export class RootView implements PassiveView<RootViewParams> {
   private lastSelectedPanelId: string | null = null;
   private lastActivePageNumber = 1;
   private lastActiveSectionId: string | null = null;
+  private lastPhase: RootHsmState["phase"] | null = null;
+  private lastWorkspaceView: RootHsmState["workspaceView"] | null = null;
+  private lastFilmstripOpen: boolean | null = null;
   private cachedScriptSnapshot: ProjectSnapshot | null = null;
   private cachedScriptIndex: ProjectScriptIndex | null = null;
 
@@ -164,7 +196,6 @@ export class RootView implements PassiveView<RootViewParams> {
     this.lastActivePageNumber = activePage?.pageNumber ?? 0;
     this.lastActiveSectionId = activePage?.storySectionId ?? null;
 
-    const { slotImageUrls, revisionImageUrls } = buildImageUrlMaps(state);
     const pages = state.snapshot?.pages ?? [];
 
     if (typeof document !== "undefined") {
@@ -210,6 +241,24 @@ export class RootView implements PassiveView<RootViewParams> {
       pendingSseCount: state.pendingSseEvents.length,
       notice: state.notice,
     });
+
+    const toolbarOnly = isToolbarOnlyFastPath({
+      patches: params.patches,
+      prevPhase: this.lastPhase,
+      nextPhase: state.phase,
+      prevWorkspaceView: this.lastWorkspaceView,
+      nextWorkspaceView: state.workspaceView,
+      prevFilmstripOpen: this.lastFilmstripOpen,
+      nextFilmstripOpen: state.filmstripOpen,
+    });
+    this.lastPhase = state.phase;
+    this.lastWorkspaceView = state.workspaceView;
+    this.lastFilmstripOpen = state.filmstripOpen;
+    if (toolbarOnly) {
+      return;
+    }
+
+    const { slotImageUrls, revisionImageUrls } = buildImageUrlMaps(state);
 
     this.workspaceEl.style.display =
       state.workspaceView === "stage" ? "grid" : "none";

@@ -43,11 +43,67 @@ export interface InspectorViewParams {
   getRescueMaskBase64: () => string;
 }
 
+export function buildInspectorRenderKey(params: InspectorViewParams): string {
+  const { snapshot, page } = params;
+  if (!snapshot || !page) {
+    return `empty|${params.inspectorTab}|${params.scriptScope}`;
+  }
+  const pagesSig = snapshot.pages
+    .map((pg) => {
+      const openPins = pg.spec.panels.reduce(
+        (sum, p) => sum + p.feedbackPins.filter((pin) => !pin.resolved).length,
+        0,
+      );
+      return `${pg.id}:${pg.pageNumber}:${pg.version}:${openPins}`;
+    })
+    .join(",");
+  const selectedPanel = page.spec.panels.find(
+    (p) => p.id === params.selectedPanelId,
+  );
+  const panelSig = selectedPanel
+    ? `${selectedPanel.id}:${selectedPanel.slotId ?? ""}:${selectedPanel.protrusion ? "1" : "0"}:${selectedPanel.subjects
+        .map((s) => `${s.id}:${s.facing}:${s.allowBreakout ? "1" : "0"}`)
+        .join(",")}`
+    : "";
+  const slot = selectedPanel?.slotId
+    ? snapshot.slots.find((s) => s.id === selectedPanel.slotId)
+    : undefined;
+  const revSig = selectedPanel?.slotId
+    ? snapshot.revisions
+        .filter((r) => r.slotId === selectedPanel.slotId)
+        .map(
+          (r) =>
+            `${r.id}:${r.isActive ? "1" : "0"}:${r.auditScore ?? ""}:${params.revisionImageUrls[r.id] ?? ""}`,
+        )
+        .join(",")
+    : "";
+  return [
+    snapshot.project.id,
+    snapshot.project.updatedAt,
+    page.id,
+    String(page.version),
+    params.inspectorTab,
+    params.scriptScope,
+    params.selectedPanelId ?? "",
+    params.selectedPawnId ?? "",
+    params.activePinId ?? "",
+    params.tool,
+    String(params.rescueStrokeCount),
+    pagesSig,
+    panelSig,
+    slot?.status ?? "",
+    revSig,
+  ].join("|");
+}
+
 export class InspectorView implements PassiveView<InspectorViewParams> {
   readonly el: HTMLElement;
   private readonly tabButtons = new Map<InspectorTab, HTMLButtonElement>();
   private readonly scrollEl: HTMLDivElement;
   private rescuePromptDraft = "Fix anatomical detail";
+  private lastRenderKey = "";
+  private lastScrollContextKey = "";
+  private lastPinsBadgeCount = -1;
 
   constructor(private readonly emitRoot: CorHandler<RootHsmEvent>) {
     this.el = createHtmlEl("aside", {
@@ -256,6 +312,9 @@ export class InspectorView implements PassiveView<InspectorViewParams> {
         const card = createHtmlEl("button", {
           class: `gm-script-panel-card${isSel ? " active" : ""}`,
           type: "button",
+        });
+        card.addEventListener("mousedown", (ev) => {
+          if (ev.button === 0) ev.preventDefault();
         });
         card.addEventListener("click", () => {
           this.emitRoot({ type: "SELECT_PANEL", panelId: panel.panelId });
@@ -850,10 +909,24 @@ export class InspectorView implements PassiveView<InspectorViewParams> {
       const isActive = id === params.inspectorTab;
       btn.classList.toggle("active", isActive);
       btn.setAttribute("aria-selected", isActive ? "true" : "false");
-      if (id === "pins") {
+      if (id === "pins" && this.lastPinsBadgeCount !== pinCount) {
+        this.lastPinsBadgeCount = pinCount;
         btn.innerHTML = `${iconPin()}<span>注釈ピン${pinCount > 0 ? ` (${pinCount})` : ""}</span>`;
       }
     }
+
+    const renderKey = buildInspectorRenderKey(params);
+    if (renderKey === this.lastRenderKey) {
+      return;
+    }
+
+    const scrollContextKey = `${params.snapshot?.project.id ?? ""}:${params.inspectorTab}:${
+      params.inspectorTab === "script" && params.scriptScope === "episode"
+        ? "episode"
+        : (params.page?.id ?? "")
+    }`;
+    const preserveScroll = scrollContextKey === this.lastScrollContextKey;
+    const prevScrollTop = this.scrollEl.scrollTop;
 
     this.scrollEl.innerHTML = "";
     if (!params.snapshot || !params.page) {
@@ -864,6 +937,9 @@ export class InspectorView implements PassiveView<InspectorViewParams> {
           "プロジェクトとページを選択してください。",
         ),
       );
+      this.lastRenderKey = renderKey;
+      this.lastScrollContextKey = scrollContextKey;
+      this.scrollEl.scrollTop = 0;
       return;
     }
 
@@ -874,6 +950,10 @@ export class InspectorView implements PassiveView<InspectorViewParams> {
     } else {
       this.renderPanelTab(params);
     }
+
+    this.lastRenderKey = renderKey;
+    this.lastScrollContextKey = scrollContextKey;
+    this.scrollEl.scrollTop = preserveScroll ? prevScrollTop : 0;
   }
 
   destroy(): void {

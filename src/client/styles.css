@@ -478,6 +478,7 @@ p {
   font-family: var(--mono);
   font-size: 11.5px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--accent);
   padding: 0 6px;
   white-space: nowrap;
@@ -519,6 +520,7 @@ p {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 176px;
   height: 24px;
   padding: 0 9px;
   border: 1px solid var(--line);
@@ -527,6 +529,7 @@ p {
   color: var(--muted);
   font-family: var(--mono);
   font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -636,6 +639,8 @@ p {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
   padding: 8px 10px 16px;
   display: flex;
   flex-direction: column;
@@ -647,16 +652,15 @@ p {
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 14px;
+  height: 16px;
+  flex: 0 0 16px;
   border: 0;
   background: transparent;
   color: transparent;
   cursor: pointer;
   padding: 0;
   position: relative;
-  transition:
-    height 0.12s ease,
-    color 0.12s ease;
+  transition: color 0.12s ease;
 }
 
 .gm-rail-insert::before {
@@ -671,7 +675,6 @@ p {
 
 .gm-rail-insert:hover,
 .gm-rail-insert:focus-visible {
-  height: 22px;
   color: var(--accent);
 }
 
@@ -692,9 +695,20 @@ p {
   border: 1px solid transparent;
   font-family: var(--mono);
   font-size: 9.5px;
+  opacity: 0;
+  transform: scale(0.96);
+  pointer-events: none;
+  transition:
+    opacity 0.12s ease,
+    transform 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
 }
 
-.gm-rail-insert:hover .gm-rail-insert-pill {
+.gm-rail-insert:hover .gm-rail-insert-pill,
+.gm-rail-insert:focus-visible .gm-rail-insert-pill {
+  opacity: 1;
+  transform: scale(1);
   border-color: var(--accent-line);
   color: var(--accent-strong);
 }
@@ -888,6 +902,8 @@ p {
   align-items: flex-start;
   justify-content: center;
   overflow: auto;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
   padding: 18px 54px 28px;
   background: radial-gradient(
     circle at 50% 0%,
@@ -1298,6 +1314,8 @@ p {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -1657,6 +1675,8 @@ p {
   width: 100%;
   height: 100%;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
   padding: 18px 22px 40px;
   background: var(--bg);
 }

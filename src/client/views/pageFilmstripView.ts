@@ -21,6 +21,53 @@ export interface PageFilmstripParams {
 
 const DRAG_THRESHOLD_PX = 6;
 
+export function buildFilmstripStructureKey(
+  pages: readonly PageRecord[],
+  slotImageUrls: Readonly<Record<string, string>>,
+): string {
+  return pages
+    .map((page) => {
+      const unresolvedPins = page.spec.panels.reduce(
+        (sum, p) => sum + p.feedbackPins.filter((pin) => !pin.resolved).length,
+        0,
+      );
+      const panelSig = page.spec.panels
+        .map(
+          (panel) =>
+            `${panel.id}=${panel.slotId ? (slotImageUrls[panel.slotId] ?? "") : ""}`,
+        )
+        .join(",");
+      return `${page.id}:${page.pageNumber}:${page.version}:${page.storySectionId ?? ""}:${page.spec.panels.length}:${unresolvedPins}:${panelSig}`;
+    })
+    .join("|");
+}
+
+export function computeMinimalScrollTopForBounds(args: {
+  containerScrollTop: number;
+  containerClientHeight: number;
+  itemTop: number;
+  itemHeight: number;
+  paddingPx?: number;
+}): number {
+  const pad = Math.max(0, args.paddingPx ?? 6);
+  if (args.containerClientHeight <= 0) {
+    return args.containerScrollTop;
+  }
+  const viewTop = args.containerScrollTop + pad;
+  const viewBottom = args.containerScrollTop + args.containerClientHeight - pad;
+  const itemBottom = args.itemTop + args.itemHeight;
+  if (args.itemHeight + pad * 2 > args.containerClientHeight) {
+    return Math.max(0, args.itemTop - pad);
+  }
+  if (args.itemTop < viewTop) {
+    return Math.max(0, args.itemTop - pad);
+  }
+  if (itemBottom > viewBottom) {
+    return Math.max(0, itemBottom - args.containerClientHeight + pad);
+  }
+  return args.containerScrollTop;
+}
+
 interface RailDragState {
   pointerId: number;
   draggedId: string;
@@ -37,6 +84,8 @@ export class PageFilmstripView implements PassiveView<PageFilmstripParams> {
   private readonly countEl: HTMLSpanElement;
   private readonly listEl: HTMLDivElement;
   private lastActivePageId: string | null = null;
+  private lastStructureKey = "";
+  private pendingClickedPageId: string | null = null;
   private currentPages: readonly PageRecord[] = [];
   private disabled = false;
   private drag: RailDragState | null = null;
@@ -188,6 +237,9 @@ export class PageFilmstripView implements PassiveView<PageFilmstripParams> {
     const pill = createHtmlEl("span", { class: "gm-rail-insert-pill" });
     pill.innerHTML = `${iconPlus()}P${insertAt}`;
     btn.appendChild(pill);
+    btn.addEventListener("mousedown", (ev) => {
+      if (ev.button === 0) ev.preventDefault();
+    });
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.emitRoot({
@@ -203,90 +255,136 @@ export class PageFilmstripView implements PassiveView<PageFilmstripParams> {
     this.currentPages = params.pages;
     this.disabled = params.disabled;
     this.countEl.textContent = `${params.pages.length}P`;
-    this.listEl.innerHTML = "";
 
-    const firstSection = params.pages[0]?.storySectionId ?? null;
-    this.listEl.appendChild(
-      this.makeInsertButton(1, firstSection, "先頭 (P1) にページを挿入"),
+    const structureKey = buildFilmstripStructureKey(
+      params.pages,
+      params.slotImageUrls,
     );
 
-    let activeCardEl: HTMLElement | null = null;
-    params.pages.forEach((page, idx) => {
-      const isActive = page.id === params.activePageId;
-      const unresolvedPins = page.spec.panels.reduce(
-        (sum, p) => sum + p.feedbackPins.filter((pin) => !pin.resolved).length,
-        0,
+    if (structureKey !== this.lastStructureKey) {
+      const prevScrollTop = this.listEl.scrollTop;
+      const frag = document.createDocumentFragment();
+
+      const firstSection = params.pages[0]?.storySectionId ?? null;
+      frag.appendChild(
+        this.makeInsertButton(1, firstSection, "先頭 (P1) にページを挿入"),
       );
 
-      const card = createHtmlEl("div", {
-        class: `gm-rail-card${isActive ? " active" : ""}`,
-        "data-page-id": page.id,
-        role: "button",
-        tabindex: "0",
-        title: `P${page.pageNumber} (${page.id}) — クリックで表示 / ドラッグで並び替え`,
-      });
-      const thumb = createHtmlEl("div", { class: "gm-rail-thumb" });
-      thumb.innerHTML = renderMiniSpecPageSvg(
-        page.spec,
-        params.slotImageUrls,
-        `rail_${page.id}`,
-        { showBalloons: false },
-      );
+      params.pages.forEach((page, idx) => {
+        const isActive = page.id === params.activePageId;
+        const unresolvedPins = page.spec.panels.reduce(
+          (sum, p) =>
+            sum + p.feedbackPins.filter((pin) => !pin.resolved).length,
+          0,
+        );
 
-      const meta = createHtmlEl("div", { class: "gm-rail-meta" });
-      meta.appendChild(
-        createHtmlEl(
-          "span",
-          { class: "gm-rail-num" },
-          `P${String(page.pageNumber).padStart(2, "0")}`,
-        ),
-      );
+        const card = createHtmlEl("div", {
+          class: `gm-rail-card${isActive ? " active" : ""}`,
+          "data-page-id": page.id,
+          role: "button",
+          tabindex: "0",
+          title: `P${page.pageNumber} (${page.id}) — クリックで表示 / ドラッグで並び替え`,
+        });
+        const thumb = createHtmlEl("div", { class: "gm-rail-thumb" });
+        thumb.innerHTML = renderMiniSpecPageSvg(
+          page.spec,
+          params.slotImageUrls,
+          `rail_${page.id}`,
+          { showBalloons: false },
+        );
 
-      const badges = createHtmlEl("span", { class: "gm-rail-badges" });
-      badges.appendChild(
-        createHtmlEl(
-          "span",
-          { class: "gm-muted" },
-          `${page.spec.panels.length}コマ`,
-        ),
-      );
-      if (unresolvedPins > 0) {
-        const pinPill = createHtmlEl("span", { class: "gm-pin-pill" });
-        pinPill.innerHTML = `${iconPin()}${unresolvedPins}`;
-        badges.appendChild(pinPill);
-      }
-      meta.appendChild(badges);
+        const meta = createHtmlEl("div", { class: "gm-rail-meta" });
+        meta.appendChild(
+          createHtmlEl(
+            "span",
+            { class: "gm-rail-num" },
+            `P${String(page.pageNumber).padStart(2, "0")}`,
+          ),
+        );
 
-      card.append(thumb, meta);
-      card.addEventListener("click", () => {
-        this.emitRoot({ type: "SELECT_PAGE", pageId: page.id });
-      });
-      card.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter" || ev.key === " ") {
-          ev.preventDefault();
-          this.emitRoot({ type: "SELECT_PAGE", pageId: page.id });
+        const badges = createHtmlEl("span", { class: "gm-rail-badges" });
+        badges.appendChild(
+          createHtmlEl(
+            "span",
+            { class: "gm-muted" },
+            `${page.spec.panels.length}コマ`,
+          ),
+        );
+        if (unresolvedPins > 0) {
+          const pinPill = createHtmlEl("span", { class: "gm-pin-pill" });
+          pinPill.innerHTML = `${iconPin()}${unresolvedPins}`;
+          badges.appendChild(pinPill);
         }
+        meta.appendChild(badges);
+
+        card.append(thumb, meta);
+        card.addEventListener("mousedown", (ev) => {
+          if (ev.button === 0) ev.preventDefault();
+        });
+        card.addEventListener("click", () => {
+          this.pendingClickedPageId = page.id;
+          this.emitRoot({ type: "SELECT_PAGE", pageId: page.id });
+        });
+        card.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            this.pendingClickedPageId = page.id;
+            this.emitRoot({ type: "SELECT_PAGE", pageId: page.id });
+          }
+        });
+
+        frag.appendChild(card);
+
+        frag.appendChild(
+          this.makeInsertButton(
+            idx + 2,
+            page.storySectionId,
+            `P${page.pageNumber} の後ろ (新 P${idx + 2}) にページを挿入`,
+          ),
+        );
       });
 
-      this.listEl.appendChild(card);
-      if (isActive) activeCardEl = card;
+      this.listEl.replaceChildren(frag);
+      this.lastStructureKey = structureKey;
+      this.listEl.scrollTop = prevScrollTop;
+    } else {
+      for (const card of this.listEl.querySelectorAll<HTMLElement>(
+        ".gm-rail-card",
+      )) {
+        card.classList.toggle(
+          "active",
+          card.dataset.pageId === params.activePageId,
+        );
+      }
+    }
 
-      this.listEl.appendChild(
-        this.makeInsertButton(
-          idx + 2,
-          page.storySectionId,
-          `P${page.pageNumber} の後ろ (新 P${idx + 2}) にページを挿入`,
-        ),
-      );
-    });
+    const clickedInRail =
+      params.activePageId !== null &&
+      this.pendingClickedPageId === params.activePageId;
+    this.pendingClickedPageId = null;
 
-    if (
-      activeCardEl &&
-      params.activePageId &&
-      params.activePageId !== this.lastActivePageId
-    ) {
+    if (params.activePageId !== this.lastActivePageId) {
       this.lastActivePageId = params.activePageId;
-      (activeCardEl as HTMLElement).scrollIntoView({ block: "nearest" });
+      if (!clickedInRail && params.activePageId) {
+        let activeCardEl: HTMLElement | null = null;
+        for (const card of this.listEl.querySelectorAll<HTMLElement>(
+          ".gm-rail-card",
+        )) {
+          if (card.dataset.pageId === params.activePageId) {
+            activeCardEl = card;
+            break;
+          }
+        }
+        if (activeCardEl) {
+          this.listEl.scrollTop = computeMinimalScrollTopForBounds({
+            containerScrollTop: this.listEl.scrollTop,
+            containerClientHeight: this.listEl.clientHeight,
+            itemTop: activeCardEl.offsetTop,
+            itemHeight: activeCardEl.offsetHeight,
+            paddingPx: 8,
+          });
+        }
+      }
     }
   }
 
