@@ -43,7 +43,10 @@ import {
   saveProjectAssetBytes,
 } from "./generationPipeline";
 import { buildPdfFromPngPages } from "./pdfExport";
-import { createBinaryRectMaskPng } from "./pngMaskStats";
+import {
+  buildValidatedBreakoutMaskPng,
+  createDilatedInkMaskFromGuidePng,
+} from "./pngMaskStats";
 import { renderSpecPagePreviewPng } from "./previewRenderer";
 import type { ImageGenerationProvider } from "./providers/types";
 
@@ -356,7 +359,12 @@ export async function renderPageSfxAsset(
     stage?: "draft" | "clean";
     seed?: number;
   },
-): Promise<{ assetPath: string; stage: "draft" | "clean"; bytes: Uint8Array }> {
+): Promise<{
+  assetPath: string;
+  stage: "draft" | "clean";
+  bytes: Uint8Array;
+  pageVersion: number;
+}> {
   const page = deps.store.getPage(opts.projectId, opts.pageId);
   if (!page) throw new NotFoundError(`Page "${opts.pageId}" was not found`);
   const sfx = page.spec.sfx.find((s) => s.id === opts.sfxId);
@@ -477,12 +485,15 @@ export async function renderPageSfxAsset(
       ]);
 
       const maskPng = join(scratch, "sfx_mask.png");
-      const maskBytes = await createBinaryRectMaskPng(genWidthPx, genHeightPx, [
-        0,
-        0,
-        genWidthPx,
-        genHeightPx,
-      ]);
+      const guideBytes = await Bun.file(guidePng).bytes();
+      const dilateRadiusPx = Math.max(
+        12,
+        Math.round(Math.min(genWidthPx, genHeightPx) * 0.055),
+      );
+      const maskBytes = await createDilatedInkMaskFromGuidePng(
+        guideBytes,
+        dilateRadiusPx,
+      );
       await Bun.write(maskPng, maskBytes);
 
       // Step 2: Stylized FLUX pass guided by visible dark-on-white glyph image
@@ -561,7 +572,7 @@ export async function renderPageSfxAsset(
     );
 
     // Record renderedAssetPath & stage via CommandEngine (never mutating SQLite directly!)
-    deps.engine.execute({
+    const updatedOut = deps.engine.execute({
       actor: "agent",
       command: {
         type: "upsert-sfx",
@@ -575,8 +586,11 @@ export async function renderPageSfxAsset(
         },
       },
     });
+    const latestPage = deps.store.getPage(opts.projectId, opts.pageId);
+    const pageVersion =
+      updatedOut.page?.version ?? latestPage?.version ?? page.version;
 
-    return { assetPath, stage, bytes: finalBytes };
+    return { assetPath, stage, bytes: finalBytes, pageVersion };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -660,43 +674,103 @@ async function buildPagePsdManifest(
           );
         }
 
-        // Multi-character breakout: intersect with SAM3 detection on allowBreakout pawn(s)
-        const breakoutPawn = panel.subjects.find((s) => s.allowBreakout);
-        if (panel.protrusion && panel.subjects.length > 1 && breakoutPawn) {
-          const breakoutCast = castById.get(breakoutPawn.castId);
-          const targetNoun =
-            breakoutCast &&
-            /\b(mecha|robot|mech|drone|tower)\b/i.test(
-              breakoutCast.appearancePrompt,
-            )
-              ? "robot"
-              : "person";
-          const sam3CacheRel = `masks/cache_${providerTag}_${revTag}_${breakoutPawn.id}_sam3.png`;
-          const cachedSam3 = resolveProjectAssetPath(
+        // Multi-character breakout: combine & spatially validate SAM3 masks for ALL allowBreakout pawns
+        const breakoutPawns = panel.subjects.filter((s) => s.allowBreakout);
+        if (
+          panel.protrusion &&
+          panel.subjects.length > 1 &&
+          breakoutPawns.length > 0 &&
+          breakoutPawns.length < panel.subjects.length
+        ) {
+          const snapped = snapPanelCanvasDimensions(
+            genBounds[2] - genBounds[0],
+            genBounds[3] - genBounds[1],
+          );
+          const validatedKey = breakoutPawns.map((p) => p.id).join("_");
+          const validatedCacheRel = `masks/cache_${providerTag}_${revTag}_${validatedKey}_breakout_v2.png`;
+          const cachedValidated = resolveProjectAssetPath(
             deps.store,
             projectId,
-            sam3CacheRel,
+            validatedCacheRel,
           );
-          if (cachedSam3 && existsSync(cachedSam3)) {
-            sam3PawnMaskPath = cachedSam3;
+          if (cachedValidated && existsSync(cachedValidated)) {
+            sam3PawnMaskPath = cachedValidated;
           } else {
-            const snapped = snapPanelCanvasDimensions(
-              genBounds[2] - genBounds[0],
-              genBounds[3] - genBounds[1],
-            );
-            const proj = projectPawnToCanvas(breakoutPawn, genBounds, snapped);
-            const sam3 = await deps.imageProvider.detectSam3({
-              slotId: panel.slotId ?? panel.id,
-              sourceImagePath: artImagePath,
-              targetNoun,
-              ...(proj ? { restrictPixelBBox: proj.pixelBBox } : {}),
-            });
-            sam3PawnMaskPath = await saveProjectAssetBytes(
-              deps.store,
-              projectId,
-              sam3CacheRel,
-              sam3.maskPngBytes,
-            );
+            const sam3BytesList: Uint8Array[] = [];
+            const breakoutNormBBoxes: Array<[number, number, number, number]> =
+              [];
+            for (const bp of breakoutPawns) {
+              const proj = projectPawnToCanvas(bp, genBounds, snapped);
+              if (proj) {
+                breakoutNormBBoxes.push(proj.normalizedBBox);
+              }
+              const breakoutCast = castById.get(bp.castId);
+              const targetNoun =
+                breakoutCast &&
+                (breakoutCast.archetype === "mecha" ||
+                  /\b(mecha|robot|mech|drone|tower)\b/i.test(
+                    breakoutCast.appearancePrompt,
+                  ))
+                  ? "robot"
+                  : "person";
+              const sam3CacheRel = `masks/cache_${providerTag}_${revTag}_${bp.id}_sam3.png`;
+              const cachedSam3 = resolveProjectAssetPath(
+                deps.store,
+                projectId,
+                sam3CacheRel,
+              );
+              if (cachedSam3 && existsSync(cachedSam3)) {
+                sam3BytesList.push(await Bun.file(cachedSam3).bytes());
+              } else {
+                const sam3 = await deps.imageProvider.detectSam3({
+                  slotId: panel.slotId ?? panel.id,
+                  sourceImagePath: artImagePath,
+                  targetNoun,
+                  ...(proj ? { restrictPixelBBox: proj.pixelBBox } : {}),
+                });
+                await saveProjectAssetBytes(
+                  deps.store,
+                  projectId,
+                  sam3CacheRel,
+                  sam3.maskPngBytes,
+                );
+                sam3BytesList.push(sam3.maskPngBytes);
+              }
+            }
+
+            if (birefnetMaskPath && breakoutNormBBoxes.length > 0) {
+              const [pbx1, pby1, pbx2, pby2] = panelBounds(panel.shape);
+              const gw = Math.max(1e-4, genBounds[2] - genBounds[0]);
+              const gh = Math.max(1e-4, genBounds[3] - genBounds[1]);
+              const panelInteriorNormBBox: [number, number, number, number] = [
+                Math.max(0, Math.min(1, (pbx1 - genBounds[0]) / gw)),
+                Math.max(0, Math.min(1, (pby1 - genBounds[1]) / gh)),
+                Math.max(0, Math.min(1, (pbx2 - genBounds[0]) / gw)),
+                Math.max(0, Math.min(1, (pby2 - genBounds[1]) / gh)),
+              ];
+              const nonBreakoutNormBBoxes = panel.subjects
+                .filter((s) => !s.allowBreakout)
+                .map((s) => projectPawnToCanvas(s, genBounds, snapped))
+                .filter((p): p is NonNullable<typeof p> => Boolean(p))
+                .map((p) => p.normalizedBBox);
+              const birefBytes = await Bun.file(birefnetMaskPath).bytes();
+              const validatedBytes = await buildValidatedBreakoutMaskPng({
+                width: snapped.widthPx,
+                height: snapped.heightPx,
+                birefnetPngBytes: birefBytes,
+                sam3PngBytesList: sam3BytesList,
+                breakoutNormBBoxes,
+                nonBreakoutNormBBoxes,
+                allowedEdges: panel.protrusion.allowedEdges,
+                panelInteriorNormBBox,
+              });
+              sam3PawnMaskPath = await saveProjectAssetBytes(
+                deps.store,
+                projectId,
+                validatedCacheRel,
+                validatedBytes,
+              );
+            }
           }
         }
       }
@@ -1054,6 +1128,82 @@ export function buildPanelPreviewOverlaySvg(
 
   pieces.push("</svg>");
   return pieces.join("\n");
+}
+
+/**
+ * 既存のキャッシュ済み BiRefNet / SAM3 マスクを収集し、`render-preview` にぶち抜き描画を反映する
+ * （未キャッシュ時は GPU を待機させず空マップを返す）。
+ */
+export function resolveCachedProtrusionMasksForPage(
+  store: MangaStore,
+  projectId: string,
+  spec: SpecPageV04,
+  widthPx: number,
+  providerIds: readonly string[] = ["comfy", "fake"],
+): Record<
+  string,
+  {
+    birefnetMaskPath?: string | null;
+    sam3PawnMaskPath?: string | null;
+    frameKnockoutHaloPx?: number;
+  }
+> {
+  const out: Record<
+    string,
+    {
+      birefnetMaskPath?: string | null;
+      sam3PawnMaskPath?: string | null;
+      frameKnockoutHaloPx?: number;
+    }
+  > = {};
+  for (const panel of spec.panels) {
+    if (!panel.protrusion || !panel.slotId) continue;
+    const activeRevision = store
+      .listRevisionsForSlot(panel.slotId)
+      .find((r) => r.isActive);
+    const revTag = (activeRevision?.id ?? panel.id).replace(
+      /[^a-zA-Z0-9_-]/g,
+      "_",
+    );
+    const breakoutPawns = panel.subjects.filter((s) => s.allowBreakout);
+    const validatedKey = breakoutPawns.map((p) => p.id).join("_");
+
+    for (const rawPid of providerIds) {
+      const providerTag = rawPid.replace(/[^a-zA-Z0-9_-]/g, "_");
+      const birefPath = resolveProjectAssetPath(
+        store,
+        projectId,
+        `masks/cache_${providerTag}_${revTag}_birefnet.png`,
+      );
+      if (!birefPath || !existsSync(birefPath)) continue;
+
+      let sam3Path: string | null = null;
+      if (
+        panel.subjects.length > 1 &&
+        breakoutPawns.length > 0 &&
+        breakoutPawns.length < panel.subjects.length
+      ) {
+        const v2 = resolveProjectAssetPath(
+          store,
+          projectId,
+          `masks/cache_${providerTag}_${revTag}_${validatedKey}_breakout_v2.png`,
+        );
+        if (v2 && existsSync(v2)) {
+          sam3Path = v2;
+        }
+      }
+      out[panel.id] = {
+        birefnetMaskPath: birefPath,
+        sam3PawnMaskPath: sam3Path,
+        frameKnockoutHaloPx: Math.max(
+          2,
+          Math.round(panel.protrusion.frameKnockoutHalo * widthPx),
+        ),
+      };
+      break;
+    }
+  }
+  return out;
 }
 
 export type ExportablePanelShape = SpecPanelV04;

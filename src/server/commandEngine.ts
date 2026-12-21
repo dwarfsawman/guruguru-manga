@@ -11,10 +11,7 @@ import {
   balloonInscribedFactor,
   ellipseBoundaryPoint,
 } from "../shared/balloonShape";
-import {
-  constrainBalloonTailTipToBounds,
-  initialBalloonTailTip,
-} from "../shared/balloonTailAim";
+import { constrainBalloonTailTipToBounds } from "../shared/balloonTailAim";
 import {
   CommandEnvelopeSchema,
   type CommandActor,
@@ -35,6 +32,7 @@ import {
 } from "../shared/dialogueAutoLayout";
 import {
   applyNonDegradationRule,
+  type CastDefinition,
   type PanelSlot,
   type ReferenceSlot,
   type Revision,
@@ -69,6 +67,7 @@ import {
   type SpecPageV04,
   type SpecPanelV04,
   type SpecPreflightDiagnostic,
+  type SpecSfxV04,
 } from "../shared/specV04";
 import {
   estimateLongestNaturalBunsetsuChars,
@@ -82,6 +81,19 @@ export class NotFoundError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "NotFoundError";
+  }
+}
+
+export class DuplicateConflictError extends Error {
+  readonly statusCode = 409;
+  readonly code: string;
+  readonly hint?: string;
+
+  constructor(code: string, message: string, hint?: string) {
+    super(message);
+    this.name = "DuplicateConflictError";
+    this.code = code;
+    this.hint = hint;
   }
 }
 
@@ -504,14 +516,20 @@ function pointHitsSiblingRect(
   return false;
 }
 
+const OFFSCREEN_SPEAKER_LABEL_RE =
+  /\b(VO|V\.O\.|O\.S\.|OS|OFF|COMMS|RADIO|INTERCOM|SYSTEM|PA)\b|通信|無線|モノローグ|ナレーション|アナウンス|画面外/i;
+
 function computeAimedBalloonTail(params: {
   balloonId: string;
   balloonCenter: { x: number; y: number };
   balloonSize: { x: number; y: number };
   orderIndex: number;
   speakerCastId?: string | null;
+  speakerLabel?: string | null;
+  castById?: ReadonlyMap<string, CastDefinition>;
   balloonStyle?: string;
   panel: SpecPanelV04 | null;
+  panelSfx?: readonly SpecSfxV04[];
   siblingRects: readonly SiblingBalloonRect[];
   tailWidth: number;
   faceZones?: readonly DialogueAvoidZone[];
@@ -520,31 +538,61 @@ function computeAimedBalloonTail(params: {
     balloonId,
     balloonCenter,
     balloonSize,
-    orderIndex,
     speakerCastId,
+    speakerLabel,
+    castById,
     balloonStyle,
     panel,
+    panelSfx = [],
     siblingRects,
     faceZones = [],
   } = params;
 
-  const speakerPawn =
+  const normalizedLabel = speakerLabel?.trim() ?? "";
+  let speakerPawn =
     panel && speakerCastId
       ? (panel.subjects.find((subj) => subj.castId === speakerCastId) ?? null)
       : null;
 
-  // Off-panel radio/comms or off-screen named speakers must not point a random tail at another character.
+  // Off-panel radio/comms or off-screen named speakers must never point a tail at another character.
   if (balloonStyle === "telecom" && !speakerPawn) {
     return null;
   }
   if (speakerCastId && !speakerPawn) {
     return null;
   }
-  if (!speakerCastId && (!panel || panel.subjects.length !== 1)) {
+  if (!speakerCastId) {
+    if (!panel || panel.subjects.length !== 1) {
+      return null;
+    }
+    if (normalizedLabel) {
+      if (OFFSCREEN_SPEAKER_LABEL_RE.test(normalizedLabel)) {
+        return null;
+      }
+      const soleSubj = panel.subjects[0]!;
+      const soleCast = castById?.get(soleSubj.castId);
+      const cleanLabel = normalizedLabel.toLowerCase();
+      const castIdLower = soleSubj.castId.toLowerCase();
+      const castNameLower = soleCast?.name.trim().toLowerCase() ?? "";
+      const matchesSole =
+        cleanLabel === castIdLower ||
+        cleanLabel.includes(castIdLower) ||
+        (castNameLower.length > 0 &&
+          (cleanLabel === castNameLower ||
+            cleanLabel.includes(castNameLower) ||
+            castNameLower.includes(cleanLabel)));
+      if (!matchesSole) {
+        return null;
+      }
+    }
+    speakerPawn = panel.subjects[0]!;
+  }
+
+  const targetPawn = speakerPawn;
+  if (!targetPawn) {
     return null;
   }
 
-  const targetPawn = speakerPawn ?? panel?.subjects[0] ?? null;
   const rx = Math.max(1e-4, balloonSize.x / 2);
   const ry = Math.max(1e-4, balloonSize.y / 2);
   const pBounds = panel ? panelBounds(panel.shape) : null;
@@ -600,110 +648,143 @@ function computeAimedBalloonTail(params: {
     };
   };
 
-  if (targetPawn) {
-    const pawnW = Math.max(1e-4, targetPawn.bbox[2] - targetPawn.bbox[0]);
-    const pawnH = Math.max(1e-4, targetPawn.bbox[3] - targetPawn.bbox[1]);
-    // SAM3 実測顔 BBox が話者ポーン内にある場合はその顎・口元を狙う
-    const matchedFace = faceZones.find((z) => {
-      const fcx = z.x + z.width * 0.5;
-      const fcy = z.y + z.height * 0.5;
-      if (
-        pGenBounds &&
-        (fcx < pGenBounds[0] ||
-          fcx > pGenBounds[2] ||
-          fcy < pGenBounds[1] ||
-          fcy > pGenBounds[3])
-      ) {
-        return false;
-      }
-      if (z.label === `face:${targetPawn.castId}`) return true;
-      return (
-        fcx >= targetPawn.bbox[0] - 0.02 &&
-        fcx <= targetPawn.bbox[2] + 0.02 &&
-        fcy >= targetPawn.bbox[1] - 0.02 &&
-        fcy <= targetPawn.bbox[1] + pawnH * 0.55
-      );
-    });
-    const mouthX = matchedFace
-      ? matchedFace.x + matchedFace.width * 0.5
-      : (targetPawn.bbox[0] + targetPawn.bbox[2]) * 0.5;
-    const mouthY = matchedFace
-      ? matchedFace.y + matchedFace.height * 0.85
-      : targetPawn.bbox[1] + pawnH * 0.28;
-    const dx = mouthX - balloonCenter.x;
-    const dy = mouthY - balloonCenter.y;
-    const dist = Math.hypot(dx, dy);
-
-    const otherPawns =
-      panel && panel.subjects.length > 1
-        ? panel.subjects.filter(
-            (subj) =>
-              subj.id !== targetPawn.id && subj.castId !== targetPawn.castId,
-          )
-        : [];
-    const rayOccludedByNonSpeaker = (vecX: number, vecY: number): boolean => {
-      for (const other of otherPawns) {
-        const ow = Math.max(1e-4, other.bbox[2] - other.bbox[0]);
-        const oh = Math.max(1e-4, other.bbox[3] - other.bbox[1]);
-        // 非話者の顔・上胸コアのみを遮蔽判定とし、離れた胴体・背景端の誤判定を抑える
-        const ox0 = other.bbox[0] + ow * 0.22;
-        const ox1 = other.bbox[2] - ow * 0.22;
-        const oy0 = other.bbox[1];
-        const oy1 = other.bbox[1] + oh * 0.38;
-        for (let s = 1; s <= 8; s += 1) {
-          const t = s / 9;
-          const sx = balloonCenter.x + vecX * t;
-          const sy = balloonCenter.y + vecY * t;
-          if (sx >= ox0 && sx <= ox1 && sy >= oy0 && sy <= oy1) {
-            return true;
-          }
-        }
-      }
+  const pawnW = Math.max(1e-4, targetPawn.bbox[2] - targetPawn.bbox[0]);
+  const pawnH = Math.max(1e-4, targetPawn.bbox[3] - targetPawn.bbox[1]);
+  // SAM3 実測顔 BBox は話者ポーンの上部 42% 以内かつ過大でない場合のみ採用し、下半身・足元誤射を防ぐ
+  const matchedFace = faceZones.find((z) => {
+    const fcx = z.x + z.width * 0.5;
+    const fcy = z.y + z.height * 0.5;
+    if (
+      pGenBounds &&
+      (fcx < pGenBounds[0] ||
+        fcx > pGenBounds[2] ||
+        fcy < pGenBounds[1] ||
+        fcy > pGenBounds[3])
+    ) {
       return false;
-    };
-
-    if (dist > 1e-4) {
-      const baseDirX = dx / dist;
-      const baseDirY = dy / dist;
-      const faceRadius = Math.min(pawnW * 0.22, pawnH * 0.11) + 0.01;
-      const candidateAngles = [0, 0.384, -0.384];
-      for (const rad of candidateAngles) {
-        const c = Math.cos(rad);
-        const s = Math.sin(rad);
-        const dirX = baseDirX * c - baseDirY * s;
-        const dirY = baseDirX * s + baseDirY * c;
-        if (rayOccludedByNonSpeaker(dirX * dist, dirY * dist)) {
-          continue;
-        }
-        const boundary = ellipseBoundaryPoint(rx, ry, dirX, dirY);
-        const boundaryDist = Math.hypot(boundary.x, boundary.y);
-        const minReach = boundaryDist + 0.013;
-        const maxReach = Math.min(
-          boundaryDist + 0.075,
-          Math.max(balloonSize.x, balloonSize.y) * 0.82,
-        );
-        const safeDistBeforeFace = Math.max(
-          boundaryDist + 0.013,
-          dist - faceRadius,
-        );
-        const reach = Math.min(
-          maxReach,
-          safeDistBeforeFace,
-          Math.max(minReach, dist * 0.56),
-        );
-        const candidate = finalizeCandidateTip({
-          x: dirX * reach,
-          y: dirY * reach,
-        });
-        if (candidate) return candidate;
-      }
-      return null;
     }
+    if (z.height > pawnH * 0.5) {
+      return false;
+    }
+    const inUpperHeadBand =
+      fcx >= targetPawn.bbox[0] - 0.02 &&
+      fcx <= targetPawn.bbox[2] + 0.02 &&
+      fcy >= targetPawn.bbox[1] - 0.02 &&
+      fcy <= targetPawn.bbox[1] + pawnH * 0.42;
+    if (!inUpperHeadBand) return false;
+    return (
+      z.label === `face:${targetPawn.castId}` || !z.label?.startsWith("face:")
+    );
+  });
+  const rawMouthX = matchedFace
+    ? matchedFace.x + matchedFace.width * 0.5
+    : (targetPawn.bbox[0] + targetPawn.bbox[2]) * 0.5;
+  const rawMouthY = matchedFace
+    ? matchedFace.y + Math.min(matchedFace.height * 0.72, pawnH * 0.22)
+    : targetPawn.bbox[1] + pawnH * 0.22;
+  const mouthX = Math.max(
+    targetPawn.bbox[0] + pawnW * 0.15,
+    Math.min(targetPawn.bbox[2] - pawnW * 0.15, rawMouthX),
+  );
+  const mouthY = Math.max(
+    targetPawn.bbox[1] + pawnH * 0.06,
+    Math.min(targetPawn.bbox[1] + pawnH * 0.3, rawMouthY),
+  );
+  const dx = mouthX - balloonCenter.x;
+  const dy = mouthY - balloonCenter.y;
+  const dist = Math.hypot(dx, dy);
+  if (!(dist > 1e-4)) {
+    return null;
   }
 
-  return finalizeCandidateTip(
-    initialBalloonTailTip(balloonCenter, balloonSize, orderIndex),
-  );
+  const otherPawns =
+    panel && panel.subjects.length > 1
+      ? panel.subjects.filter(
+          (subj) =>
+            subj.id !== targetPawn.id && subj.castId !== targetPawn.castId,
+        )
+      : [];
+  const rayOccludedByNonSpeaker = (vecX: number, vecY: number): boolean => {
+    for (const other of otherPawns) {
+      const ow = Math.max(1e-4, other.bbox[2] - other.bbox[0]);
+      const oh = Math.max(1e-4, other.bbox[3] - other.bbox[1]);
+      // 非話者の顔・胴体（上部 85%）を貫通するしっぽを禁止する
+      const ox0 = other.bbox[0] + ow * 0.08;
+      const ox1 = other.bbox[2] - ow * 0.08;
+      const oy0 = other.bbox[1];
+      const oy1 = other.bbox[1] + oh * 0.85;
+      for (let s = 1; s <= 9; s += 1) {
+        const t = s / 10;
+        const sx = balloonCenter.x + vecX * t;
+        const sy = balloonCenter.y + vecY * t;
+        if (sx >= ox0 && sx <= ox1 && sy >= oy0 && sy <= oy1) {
+          return true;
+        }
+      }
+    }
+    for (const sfx of panelSfx) {
+      const sx0 = sfx.center[0] - sfx.size[0] * 0.5 - 0.004;
+      const sy0 = sfx.center[1] - sfx.size[1] * 0.5 - 0.004;
+      const sx1 = sfx.center[0] + sfx.size[0] * 0.5 + 0.004;
+      const sy1 = sfx.center[1] + sfx.size[1] * 0.5 + 0.004;
+      for (let s = 2; s <= 10; s += 1) {
+        const t = s / 10;
+        const px = balloonCenter.x + vecX * t;
+        const py = balloonCenter.y + vecY * t;
+        if (px >= sx0 && px <= sx1 && py >= sy0 && py <= sy1) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const baseDirX = dx / dist;
+  const baseDirY = dy / dist;
+  const faceRadius = Math.min(pawnW * 0.22, pawnH * 0.11) + 0.01;
+  const candidateAngles = [0, 0.24, -0.24, 0.46, -0.46, 0.65, -0.65];
+  for (const rad of candidateAngles) {
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const dirX = baseDirX * c - baseDirY * s;
+    const dirY = baseDirX * s + baseDirY * c;
+    if (rayOccludedByNonSpeaker(dirX * dist, dirY * dist)) {
+      continue;
+    }
+    const boundary = ellipseBoundaryPoint(rx, ry, dirX, dirY);
+    const boundaryDist = Math.hypot(boundary.x, boundary.y);
+    const minReach = boundaryDist + 0.013;
+    const maxReach = Math.min(
+      boundaryDist + 0.075,
+      Math.max(balloonSize.x, balloonSize.y) * 0.82,
+    );
+    const safeDistBeforeFace = Math.max(
+      boundaryDist + 0.013,
+      dist - faceRadius,
+    );
+    const reach = Math.min(
+      maxReach,
+      safeDistBeforeFace,
+      Math.max(minReach, dist * 0.56),
+    );
+    const candidate = finalizeCandidateTip({
+      x: dirX * reach,
+      y: dirY * reach,
+    });
+    if (!candidate) continue;
+    const clampedLen = Math.hypot(candidate.tip[0], candidate.tip[1]);
+    const alignmentDot =
+      clampedLen > 1e-6
+        ? (candidate.tip[0] * baseDirX + candidate.tip[1] * baseDirY) /
+          clampedLen
+        : 0;
+    if (alignmentDot < 0.55) continue;
+    if (rayOccludedByNonSpeaker(candidate.tip[0], candidate.tip[1])) {
+      continue;
+    }
+    return candidate;
+  }
+  return null;
 }
 
 /**
@@ -1112,7 +1193,10 @@ export class CommandEngine {
 
       case "upsert-story-section": {
         this.ensureProject(command.projectId);
-        const existing = this.store.getStorySection(command.section.id);
+        const existing = this.store.getStorySection(
+          command.projectId,
+          command.section.id,
+        );
         const sectionRecord: StorySectionRecord = {
           ...command.section,
           projectId: command.projectId,
@@ -1140,13 +1224,11 @@ export class CommandEngine {
         const project = this.ensureProject(command.projectId);
         const pageId = command.pageId ?? createEntityId("page");
         if (this.store.getPage(project.id, pageId)) {
-          throw new CommandValidationError(`Page "${pageId}" already exists`, [
-            {
-              code: "duplicate-page-id",
-              message: `Page "${pageId}" already exists`,
-              hint: `Choose a unique --page-id or inspect existing pages with "bun run cli get-project --project ${project.id}".`,
-            },
-          ]);
+          throw new DuplicateConflictError(
+            "duplicate-page-id",
+            `Page "${pageId}" already exists in project "${project.id}"`,
+            `Choose a unique --page-id or inspect existing pages with "bun run cli get-project --project ${project.id}".`,
+          );
         }
         const existingPages = this.store.listPages(project.id);
         const rawPageNumber = command.pageNumber ?? existingPages.length + 1;
@@ -1238,9 +1320,7 @@ export class CommandEngine {
           orderedSpec,
           now,
         );
-        this.store.db
-          .query("UPDATE pages SET spec_json = ? WHERE id = ?")
-          .run(serializeSpecV04(syncedSpec), pageId);
+        this.store.updatePageSpecJson(project.id, pageId, syncedSpec);
 
         const finalPage: PageRecord = { ...initialPage, spec: syncedSpec };
         const updatedPages = this.store.listPages(project.id);
@@ -2042,6 +2122,11 @@ export class CommandEngine {
           } else if (command.viewTag !== undefined) {
             updated.viewTag = command.viewTag;
           }
+          if (command.sceneNote === null) {
+            delete updated.sceneNote;
+          } else if (command.sceneNote !== undefined) {
+            updated.sceneNote = command.sceneNote;
+          }
           if (command.crop === null) {
             delete updated.crop;
           } else if (command.crop !== undefined) {
@@ -2107,11 +2192,22 @@ export class CommandEngine {
           };
         });
 
-        // 1. 永続化済みの SAM3 顔回避ゾーンを自動結合（コアはハード回避、外周はソフト回避）
+        // 1. 永続化済みの SAM3 顔回避ゾーンを自動結合（コアはハード回避、外周はソフト回避、パネル単位でも保持）
         const rawFaceZones: DialogueAvoidZone[] = [];
+        const faceZonesByPanelId = new Map<string, DialogueAvoidZone[]>();
         for (const z of command.avoidZones) {
           if (z.width > 0 && z.height > 0) {
             rawFaceZones.push({ ...z });
+            const zcx = z.x + z.width * 0.5;
+            const zcy = z.y + z.height * 0.5;
+            for (const panel of currentPage.spec.panels) {
+              const [gx0, gy0, gx1, gy1] = panelGenerationBounds(panel);
+              if (zcx >= gx0 && zcx <= gx1 && zcy >= gy0 && zcy <= gy1) {
+                const list = faceZonesByPanelId.get(panel.id) ?? [];
+                list.push({ ...z });
+                faceZonesByPanelId.set(panel.id, list);
+              }
+            }
           }
         }
         for (const panel of currentPage.spec.panels) {
@@ -2120,17 +2216,21 @@ export class CommandEngine {
             `panelFaceAvoidZones:${panel.slotId}`,
           );
           if (Array.isArray(stored)) {
+            const list = faceZonesByPanelId.get(panel.id) ?? [];
             for (const zone of stored) {
               if (zone && zone.width > 0 && zone.height > 0) {
-                rawFaceZones.push({
+                const normalizedZone: DialogueAvoidZone = {
                   x: zone.x,
                   y: zone.y,
                   width: zone.width,
                   height: zone.height,
                   label: zone.label ?? `face:${panel.id}`,
-                });
+                };
+                rawFaceZones.push(normalizedZone);
+                list.push(normalizedZone);
               }
             }
+            faceZonesByPanelId.set(panel.id, list);
           }
         }
 
@@ -2278,6 +2378,19 @@ export class CommandEngine {
                     (speakerPawn.bbox[3] - speakerPawn.bbox[1]) * 0.25,
                 }
               : null;
+            const otherSpeakerAnchors =
+              prefPanel && speakerPawn && prefPanel.subjects.length > 1
+                ? prefPanel.subjects
+                    .filter(
+                      (s) =>
+                        s.id !== speakerPawn.id &&
+                        s.castId !== speakerPawn.castId,
+                    )
+                    .map((s) => ({
+                      x: (s.bbox[0] + s.bbox[2]) * 0.5,
+                      y: s.bbox[1] + (s.bbox[3] - s.bbox[1]) * 0.25,
+                    }))
+                : undefined;
             const effectiveFontSize =
               fontSizeByItemId.get(item.id) ?? entry.baseFontSize;
             const sizingShape =
@@ -2333,7 +2446,13 @@ export class CommandEngine {
               speakerLabel: item.speakerLabel || item.speakerCastId || "",
               orderIndex: index + 1,
               preferredPanelId,
+              ...(item.speakerCastId
+                ? { speakerCastId: item.speakerCastId }
+                : {}),
               ...(speakerAnchor ? { speakerAnchor } : {}),
+              ...(otherSpeakerAnchors && otherSpeakerAnchors.length > 0
+                ? { otherSpeakerAnchors }
+                : {}),
               ...(preferredCenter ? { preferredCenter } : {}),
               sizeVariants: buildBalloonSizeVariants(item.text, {
                 writingMode: entry.writingMode,
@@ -2669,6 +2788,14 @@ export class CommandEngine {
             const assignedPanel = assignment.panelId
               ? (panelById.get(assignment.panelId) ?? null)
               : null;
+            const assignedPanelSfx = assignedPanel
+              ? currentPage.spec.sfx.filter(
+                  (s) => s.panelId === assignedPanel.id,
+                )
+              : [];
+            const assignedPanelFaceZones = assignedPanel
+              ? (faceZonesByPanelId.get(assignedPanel.id) ?? [])
+              : [];
             const tail = suppressTail
               ? null
               : computeAimedBalloonTail({
@@ -2677,10 +2804,13 @@ export class CommandEngine {
                   balloonSize: obj.size,
                   orderIndex: idx + 1,
                   speakerCastId: item.speakerCastId,
+                  speakerLabel: item.speakerLabel,
+                  castById,
                   balloonStyle: entry.balloonStyle,
                   panel: assignedPanel,
+                  panelSfx: assignedPanelSfx,
                   siblingRects,
-                  faceZones: rawFaceZones,
+                  faceZones: assignedPanelFaceZones,
                   tailWidth:
                     obj.kind === "balloon" && obj.tail
                       ? obj.tail.width
@@ -2803,7 +2933,49 @@ export class CommandEngine {
             }
           }
         }
-        // 読み順逆流・過密占有率（48%超）が残存している場合は Phase 6 決定論的警告を付与
+        // RTL コマで 1 人目の話者が 2 人目の話者より左に配置されている場合は非ブロッキング警告を返す
+        if (currentPage.spec.page.readingDirection === "rtl") {
+          for (const panel of currentPage.spec.panels) {
+            if (panel.subjects.length < 2) continue;
+            const spoken = balloons
+              .filter(
+                (b) =>
+                  b.panelId === panel.id &&
+                  Boolean(b.speakerCastId) &&
+                  b.shape !== "caption" &&
+                  b.shape !== "roundRect",
+              )
+              .sort((a, b) => a.order - b.order);
+            if (spoken.length < 2) continue;
+            const first = spoken[0]!;
+            const second = spoken.find(
+              (b) => b.speakerCastId !== first.speakerCastId,
+            );
+            if (!second) continue;
+            const p1 = panel.subjects.find(
+              (s) => s.castId === first.speakerCastId,
+            );
+            const p2 = panel.subjects.find(
+              (s) => s.castId === second.speakerCastId,
+            );
+            if (!p1 || !p2) continue;
+            const [px0, , px1] = panelBounds(panel.shape);
+            const pw = Math.max(1e-4, px1 - px0);
+            const cx1 = (p1.bbox[0] + p1.bbox[2]) * 0.5;
+            const cx2 = (p2.bbox[0] + p2.bbox[2]) * 0.5;
+            if (cx1 - cx2 < -0.14 * pw) {
+              proximityWarnings.push({
+                code: "rtl-speaker-order-inversion",
+                severity: "warning",
+                panelId: panel.id,
+                balloonId: second.id,
+                message: `Panel "${panel.id}" first speaker ("${first.speakerCastId}") is staged left of second speaker ("${second.speakerCastId}") in an RTL panel`,
+                hint: "Stage the first speaker on the RIGHT and the responder on the LEFT in RTL panels (or split into two panels / vertical step) so reading order aligns with character positions.",
+              });
+            }
+          }
+        }
+        // 読み順逆流・過密占有率（48%超）・重複・しっぽ不一致が残存している場合は Phase 6 決定論的警告を付与
         const letteringGeomReport = evaluatePageLetteringGeometry(nextSpec);
         return {
           commandType: command.type,

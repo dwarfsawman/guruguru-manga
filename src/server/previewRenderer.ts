@@ -16,12 +16,19 @@ import { panelBounds } from "../shared/pageLayout";
 import { panelShapeToPolygon } from "../shared/panelShapeEdit";
 import { panelGenerationBounds, type SpecPageV04 } from "../shared/specV04";
 
+export interface PreviewProtrusionMaskEntry {
+  birefnetMaskPath?: string | null;
+  sam3PawnMaskPath?: string | null;
+  frameKnockoutHaloPx?: number;
+}
+
 export interface CompositorPreviewManifest {
   version: "0.4.0";
   widthPx: number;
   heightPx: number;
   spec: SpecPageV04;
   slotImages: Record<string, string>;
+  protrusionMasks?: Record<string, PreviewProtrusionMaskEntry>;
   overlaySvg?: string;
   drawWireframe?: boolean;
 }
@@ -32,6 +39,8 @@ export interface RenderPreviewOptions {
   compositorBinPath?: string | null;
   /** `panel.slotId` -> アクティブ `Revision.imagePath` の解決マップ。 */
   slotImages?: Record<string, string>;
+  /** `panel.id` -> キャッシュ済みぶち抜きマスクパス（プレビューでのぶち抜き再現用）。 */
+  protrusionMasks?: Record<string, PreviewProtrusionMaskEntry>;
   /** 吹き出し＋fontkit文字パス＋ドラフト擬音＋パネル番号の合成オーバーレイ SVG。 */
   overlaySvg?: string;
   /** ポーン枠・ピン・ぶち抜き点線などの空間ワイヤーフレームを描画するか（既定 true）。 */
@@ -332,6 +341,10 @@ export async function renderSpecPagePreviewPng(
         heightPx,
         spec,
         slotImages: options.slotImages ?? {},
+        ...(options.protrusionMasks &&
+        Object.keys(options.protrusionMasks).length > 0
+          ? { protrusionMasks: options.protrusionMasks }
+          : {}),
         ...(options.overlaySvg ? { overlaySvg: options.overlaySvg } : {}),
         ...(options.drawWireframe !== undefined
           ? { drawWireframe: options.drawWireframe }

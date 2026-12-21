@@ -1,7 +1,7 @@
 //! ADR-002 / ADR-004 / ADR-008: Manifest-driven page preview PNG compositing,
 //! 5-layer PhotoCraft PSD generation, and 2-stage SFX RGBA rendering.
 
-use crate::mask::{extract_protrusion_cutout, BinaryMask, MaskStats};
+use crate::mask::{BinaryMask, MaskStats};
 use crate::postprocess::{
     apply_tone_mode, composite_over, parse_hex_rgb, render_sfx_rgba_from_stylized_image_styled,
     render_sfx_rgba_from_svg_styled, sample_mean_luma_in_bounds, SfxHaloStyle, ToneMode,
@@ -19,6 +19,17 @@ use std::path::Path;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PreviewProtrusionMask {
+    #[serde(default)]
+    pub birefnet_mask_path: Option<String>,
+    #[serde(default)]
+    pub sam3_pawn_mask_path: Option<String>,
+    #[serde(default)]
+    pub frame_knockout_halo_px: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreviewManifest {
     pub version: String,
     pub width_px: u32,
@@ -26,6 +37,8 @@ pub struct PreviewManifest {
     pub spec: PreviewSpecPage,
     #[serde(default)]
     pub slot_images: HashMap<String, String>,
+    #[serde(default)]
+    pub protrusion_masks: HashMap<String, PreviewProtrusionMask>,
     #[serde(default)]
     pub overlay_svg: Option<String>,
     #[serde(default)]
@@ -93,6 +106,12 @@ pub struct PreviewPin {
 pub struct PreviewProtrusion {
     pub allowed_edges: Vec<String>,
     pub overscan_margin: f64,
+    #[serde(default = "default_preview_halo")]
+    pub frame_knockout_halo: f64,
+}
+
+fn default_preview_halo() -> f64 {
+    0.008
 }
 
 #[derive(Debug, Deserialize)]
@@ -207,38 +226,85 @@ fn load_and_place_image_in_bounds(
     Ok(layer)
 }
 
-fn load_mask_in_bounds(
+/// Loads a grayscale alpha mask into full canvas coordinates using smooth bicubic (`CatmullRom`)
+/// resampling and 1-pass separable `[1, 2, 1]/4` smoothing when upscaling, eliminating
+/// nearest-neighbor stair-stepping along high-DPI (350/600dpi) protrusion contours.
+fn load_alpha_mask_in_bounds(
     path: &str,
     bounds_px: [f64; 4],
     canvas_w: u32,
     canvas_h: u32,
-) -> Result<BinaryMask, String> {
+) -> Result<Vec<u8>, String> {
     let img = image::open(path)
         .map_err(|e| format!("Failed to open mask '{path}': {e}"))?
         .to_luma8();
+    let (src_w, src_h) = img.dimensions();
     let target_x = bounds_px[0].round() as i64;
     let target_y = bounds_px[1].round() as i64;
     let target_w = (bounds_px[2] - bounds_px[0]).round().max(1.0) as u32;
     let target_h = (bounds_px[3] - bounds_px[1]).round().max(1.0) as u32;
 
-    let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Nearest);
-    let mut mask = BinaryMask::empty(canvas_w, canvas_h);
+    let resized = if (src_w, src_h) == (target_w, target_h) {
+        img
+    } else {
+        image::imageops::resize(&img, target_w, target_h, FilterType::CatmullRom)
+    };
+
+    let tw = target_w as usize;
+    let th = target_h as usize;
+    let mut buf: Vec<u8> = resized.into_raw();
+
+    // When upscaling a lower-res neural mask (e.g., ~1024px -> 2500..4300px), apply one
+    // lightweight separable [1, 2, 1]/4 tent smoothing pass to remove source-grid stair-steps.
+    if (target_w > src_w || target_h > src_h) && tw >= 3 && th >= 3 {
+        let mut horiz = vec![0u8; tw * th];
+        for y in 0..th {
+            let row = y * tw;
+            horiz[row] = buf[row];
+            for x in 1..(tw - 1) {
+                let v = (buf[row + x - 1] as u16)
+                    + (buf[row + x] as u16) * 2
+                    + (buf[row + x + 1] as u16);
+                horiz[row + x] = ((v + 2) >> 2) as u8;
+            }
+            horiz[row + tw - 1] = buf[row + tw - 1];
+        }
+        let mut vert = vec![0u8; tw * th];
+        vert[0..tw].copy_from_slice(&horiz[0..tw]);
+        for y in 1..(th - 1) {
+            let prev = (y - 1) * tw;
+            let curr = y * tw;
+            let next = (y + 1) * tw;
+            for x in 0..tw {
+                let v = (horiz[prev + x] as u16)
+                    + (horiz[curr + x] as u16) * 2
+                    + (horiz[next + x] as u16);
+                vert[curr + x] = ((v + 2) >> 2) as u8;
+            }
+        }
+        vert[(th - 1) * tw..th * tw].copy_from_slice(&horiz[(th - 1) * tw..th * tw]);
+        buf = vert;
+    }
+
+    let cw = canvas_w as usize;
+    let ch = canvas_h as usize;
+    let mut alpha = vec![0u8; cw.saturating_mul(ch)];
     for y in 0..target_h {
         let dy = target_y + (y as i64);
         if dy < 0 || dy >= canvas_h as i64 {
             continue;
         }
+        let src_row = (y as usize) * tw;
+        let dst_row = (dy as usize) * cw;
         for x in 0..target_w {
             let dx = target_x + (x as i64);
             if dx < 0 || dx >= canvas_w as i64 {
                 continue;
             }
-            if resized.get_pixel(x, y).0[0] >= 128 {
-                mask.set(dx as u32, dy as u32, true);
-            }
+            alpha[dst_row + (dx as usize)] = buf[src_row + (x as usize)];
         }
     }
-    Ok(mask)
+    Ok(alpha)
 }
 
 fn apply_mask_to_rgba(img: &RgbaImage, mask: &BinaryMask) -> RgbaImage {
@@ -254,15 +320,336 @@ fn apply_mask_to_rgba(img: &RgbaImage, mask: &BinaryMask) -> RgbaImage {
     out
 }
 
+fn apply_alpha_mask_to_rgba(img: &RgbaImage, alpha_mask: &[u8]) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let mut out = RgbaImage::new(w, h);
+    let wu = w as usize;
+    for y in 0..h {
+        let row = (y as usize) * wu;
+        for x in 0..w {
+            let ma = alpha_mask[row + (x as usize)];
+            if ma == 0 {
+                continue;
+            }
+            let mut px = *img.get_pixel(x, y);
+            if ma < 255 {
+                px.0[3] = (((px.0[3] as u16) * (ma as u16) + 127) / 255) as u8;
+            }
+            if px.0[3] > 0 {
+                out.put_pixel(x, y, px);
+            }
+        }
+    }
+    out
+}
+
+/// Applies a smooth 8-bit foreground alpha matte and local interior RGB color decontamination
+/// (defringing) on semi-transparent boundary pixels so hair/fabric generated over dark backgrounds
+/// does not leave a dark crusty ring against a white knockout halo.
+fn decontaminate_cutout_edge_rgb(art: &RgbaImage, alpha_mask: &[u8]) -> RgbaImage {
+    let (w, h) = art.dimensions();
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut out = RgbaImage::new(w, h);
+
+    for y in 0..hu {
+        let row = y * wu;
+        for x in 0..wu {
+            let raw_a = alpha_mask[row + x];
+            if raw_a <= 24 {
+                continue;
+            }
+            let px = art.get_pixel(x as u32, y as u32).0;
+            if px[3] == 0 {
+                continue;
+            }
+            let remapped_a: u8 = if raw_a >= 236 {
+                255
+            } else {
+                let t = ((raw_a as f32) - 24.0) / (236.0 - 24.0);
+                // Smoothstep keeps anti-aliased edges crisp without muddy wide haze
+                let s = t * t * (3.0 - 2.0 * t);
+                (s * 255.0).round().clamp(1.0, 255.0) as u8
+            };
+            let final_a = (((px[3] as u16) * (remapped_a as u16) + 127) / 255) as u8;
+            if final_a == 0 {
+                continue;
+            }
+
+            if raw_a >= 236 {
+                out.put_pixel(x as u32, y as u32, Rgba([px[0], px[1], px[2], final_a]));
+                continue;
+            }
+
+            // Pull boundary RGB toward nearby opaque interior foreground pixels to strip background spill
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
+            let mut sum_w = 0.0f32;
+            let y0 = y.saturating_sub(4);
+            let y1 = (y + 4).min(hu - 1);
+            let x0 = x.saturating_sub(4);
+            let x1 = (x + 4).min(wu - 1);
+            for ny in y0..=y1 {
+                let nrow = ny * wu;
+                let dy = (ny as i32 - y as i32) as f32;
+                for nx in x0..=x1 {
+                    if alpha_mask[nrow + nx] >= 232 {
+                        let dx = (nx as i32 - x as i32) as f32;
+                        let d2 = (dx * dx + dy * dy).max(1.0);
+                        let weight = 1.0 / d2;
+                        let npx = art.get_pixel(nx as u32, ny as u32).0;
+                        sum_r += (npx[0] as f32) * weight;
+                        sum_g += (npx[1] as f32) * weight;
+                        sum_b += (npx[2] as f32) * weight;
+                        sum_w += weight;
+                    }
+                }
+            }
+
+            if sum_w > 0.0 {
+                let mr = sum_r / sum_w;
+                let mg = sum_g / sum_w;
+                let mb = sum_b / sum_w;
+                let cur_luma =
+                    0.299 * (px[0] as f32) + 0.587 * (px[1] as f32) + 0.114 * (px[2] as f32);
+                let mean_luma = 0.299 * mr + 0.587 * mg + 0.114 * mb;
+                let edge_strength = 1.0 - (remapped_a as f32 / 255.0);
+                // Stronger pull when dark background contaminates brighter interior hair/fabric
+                let blend = if mean_luma > cur_luma + 10.0 {
+                    (edge_strength * 0.90).clamp(0.0, 0.90)
+                } else {
+                    (edge_strength * 0.45).clamp(0.0, 0.45)
+                };
+                let r = ((px[0] as f32) * (1.0 - blend) + mr * blend)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let g = ((px[1] as f32) * (1.0 - blend) + mg * blend)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = ((px[2] as f32) * (1.0 - blend) + mb * blend)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                out.put_pixel(x as u32, y as u32, Rgba([r, g, b, final_a]));
+            } else {
+                out.put_pixel(x as u32, y as u32, Rgba([px[0], px[1], px[2], final_a]));
+            }
+        }
+    }
+    out
+}
+
+struct ComputedProtrusionLayers {
+    cutout_rgba: RgbaImage,
+    frame_knockout_alpha: Vec<u8>,
+    white_halo_alpha: Vec<u8>,
+    has_knockout: bool,
+}
+
+/// Computes anti-aliased protrusion cutout, Euclidean SDF white halo, and 8-bit frame knockout
+/// while stripping tiny isolated noise speckles and shallow neighbor micro-intrusions (< 3.8% page width)
+/// without clipping intentional head/weapon breakouts (even when straddling a neighbor gutter).
+fn compute_protrusion_layers(
+    w: u32,
+    h: u32,
+    art_rgba: &RgbaImage,
+    poly_mask: &BinaryMask,
+    all_neighbors_mask: &BinaryMask,
+    allowed_bounds_px: [f64; 4],
+    generation_bounds_px: [f64; 4],
+    frame_knockout_halo_px: u32,
+    birefnet_mask_path: Option<&str>,
+    sam3_pawn_mask_path: Option<&str>,
+) -> Result<ComputedProtrusionLayers, String> {
+    let len = (w as usize).saturating_mul(h as usize);
+    let allowed_band = rasterize_rect_mask_px(allowed_bounds_px, w, h);
+
+    let birefnet_alpha: Vec<u8> = match birefnet_mask_path {
+        Some(p) if Path::new(p).exists() => {
+            load_alpha_mask_in_bounds(p, generation_bounds_px, w, h)?
+        }
+        _ => art_rgba.pixels().map(|p| p.0[3]).collect(),
+    };
+    let sam3_alpha_opt: Option<Vec<u8>> = match sam3_pawn_mask_path {
+        Some(p) if Path::new(p).exists() => {
+            Some(load_alpha_mask_in_bounds(p, generation_bounds_px, w, h)?)
+        }
+        _ => None,
+    };
+
+    let full_fg_alpha: Vec<u8> = match &sam3_alpha_opt {
+        Some(sam3) => birefnet_alpha
+            .iter()
+            .zip(sam3.iter())
+            .map(|(&b, &s)| (((b as u16) * (s as u16) + 127) / 255) as u8)
+            .collect(),
+        None => birefnet_alpha,
+    };
+
+    let full_fg_core = BinaryMask::from_raw_threshold(w, h, &full_fg_alpha, 120)?;
+    let outside_band = allowed_band.subtract(poly_mask)?;
+    let raw_cutout_core = full_fg_core.intersect(&outside_band)?;
+
+    // Strip isolated tiny hair/noise dust speckles so they cannot inflate into lumpy halo blobs.
+    let min_speckle = if w >= 256 && h >= 256 {
+        ((w as usize) * (h as usize) / 45_000).max(16)
+    } else {
+        1
+    };
+    let mut cutout_core = raw_cutout_core.remove_small_components(min_speckle);
+
+    // Clip shallow accidental micro-intrusions into neighbor panels based on penetration
+    // depth along the breakout direction across all neighbor panels (preserving gutter-straddling
+    // heads and narrow vertical sword/hair breakouts while clipping shallow border slivers).
+    let mut clipped_neighbor_mask = BinaryMask::empty(w, h);
+    if all_neighbors_mask.data.iter().any(|&v| v != 0)
+        && cutout_core
+            .data
+            .iter()
+            .zip(all_neighbors_mask.data.iter())
+            .any(|(&c, &n)| c != 0 && n != 0)
+    {
+        let (mut px0, mut py0, mut px1, mut py1) = (w, h, 0u32, 0u32);
+        for y in 0..h {
+            let row = (y as usize) * (w as usize);
+            for x in 0..w {
+                if poly_mask.data[row + (x as usize)] != 0 {
+                    px0 = px0.min(x);
+                    py0 = py0.min(y);
+                    px1 = px1.max(x);
+                    py1 = py1.max(y);
+                }
+            }
+        }
+        let min_penetration_px = (w as f64) * 0.038;
+        let border_guard_px = ((w as f64) * 0.003).round().max(2.0) as u32;
+        let guarded_neighbors = all_neighbors_mask.dilate(border_guard_px);
+
+        for comp in cutout_core.connected_components() {
+            let mut n_min_x = w;
+            let mut n_min_y = h;
+            let mut n_max_x = 0u32;
+            let mut n_max_y = 0u32;
+            let mut n_sum_x = 0u64;
+            let mut n_sum_y = 0u64;
+            let mut n_count = 0u64;
+            for &idx in &comp {
+                if all_neighbors_mask.data[idx] != 0 {
+                    let x = (idx % (w as usize)) as u32;
+                    let y = (idx / (w as usize)) as u32;
+                    n_min_x = n_min_x.min(x);
+                    n_min_y = n_min_y.min(y);
+                    n_max_x = n_max_x.max(x);
+                    n_max_y = n_max_y.max(y);
+                    n_sum_x += x as u64;
+                    n_sum_y += y as u64;
+                    n_count += 1;
+                }
+            }
+            if n_count == 0 {
+                continue;
+            }
+            let iw = (n_max_x - n_min_x + 1) as f64;
+            let ih = (n_max_y - n_min_y + 1) as f64;
+            let cx = (n_sum_x as f64) / (n_count as f64);
+            let cy = (n_sum_y as f64) / (n_count as f64);
+            let outside_y = cy < (py0 as f64) || cy > (py1 as f64);
+            let outside_x = cx < (px0 as f64) || cx > (px1 as f64);
+            let penetration_px = if outside_y && !outside_x {
+                ih
+            } else if outside_x && !outside_y {
+                iw
+            } else {
+                iw.max(ih)
+            };
+            if penetration_px < min_penetration_px {
+                for &idx in &comp {
+                    if guarded_neighbors.data[idx] != 0 {
+                        cutout_core.data[idx] = 0;
+                        clipped_neighbor_mask.data[idx] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    let cutout_dist_sq = cutout_core.distance_squared_map();
+    let has_cutout = cutout_core.data.iter().any(|&v| v != 0);
+
+    // Build smooth 8-bit cutout alpha supported by a 3px envelope around the cleaned cutout core
+    // (seam-bridging 2.5px inward across the panel border while suppressing removed speckles/clips).
+    let mut render_cutout_alpha = vec![0u8; len];
+    if has_cutout {
+        for idx in 0..len {
+            if allowed_band.data[idx] == 0 || clipped_neighbor_mask.data[idx] != 0 {
+                continue;
+            }
+            let d2 = cutout_dist_sq[idx];
+            if poly_mask.data[idx] == 0 {
+                // Exterior: allow up to 3px soft anti-aliased edge ramp around cleaned core
+                if d2 <= 9.0 {
+                    render_cutout_alpha[idx] = full_fg_alpha[idx];
+                }
+            } else if d2 <= 6.25 {
+                // Interior seam bridge (~2.5px) prevents any 1px hairline seam across knocked-out frames
+                render_cutout_alpha[idx] = full_fg_alpha[idx];
+            }
+        }
+    }
+    let cutout_rgba = decontaminate_cutout_edge_rgb(art_rgba, &render_cutout_alpha);
+
+    let mut frame_knockout_alpha = vec![0u8; len];
+    let mut white_halo_alpha = vec![0u8; len];
+    let mut has_knockout = false;
+    if has_cutout && frame_knockout_halo_px > 0 {
+        let r_f = frame_knockout_halo_px as f64;
+        let max_d = r_f + 1.0;
+        let max_d_sq = max_d * max_d;
+        for idx in 0..len {
+            let d2 = cutout_dist_sq[idx];
+            if d2 > max_d_sq {
+                continue;
+            }
+            let dist = d2.sqrt();
+            let halo_cov = ((r_f + 0.85 - dist) / 1.35).clamp(0.0, 1.0);
+            if halo_cov <= 0.0 {
+                continue;
+            }
+            let ko_u8 = (halo_cov * 255.0).round() as u8;
+            if ko_u8 > 0 {
+                has_knockout = true;
+                frame_knockout_alpha[idx] = ko_u8;
+                // White halo strictly stays outside the owning panel interior and opaque subject core,
+                // while sitting directly behind semi-transparent anti-aliased cutout edges.
+                if poly_mask.data[idx] == 0 && full_fg_alpha[idx] < 236 {
+                    white_halo_alpha[idx] = ko_u8;
+                }
+            }
+        }
+    }
+
+    Ok(ComputedProtrusionLayers {
+        cutout_rgba,
+        frame_knockout_alpha,
+        white_halo_alpha,
+        has_knockout,
+    })
+}
+
 pub fn render_preview_png(manifest: &PreviewManifest, out_path: &Path) -> Result<(), String> {
     let w = manifest.width_px.max(1);
     let h = manifest.height_px.max(1);
     let scale = w as f64;
     let mut canvas = RgbaImage::from_pixel(w, h, Rgba([255, 255, 255, 255]));
 
-    // 1. Panel artworks clipped to polygon shapes
+    // 1. Panel artworks clipped to polygon shapes (+ collect protrusion art/masks for preview parity)
+    let mut preview_poly_masks: Vec<(String, Option<String>, Option<BinaryMask>)> =
+        Vec::with_capacity(manifest.spec.panels.len());
+    let mut preview_panel_arts: HashMap<String, ([f64; 4], RgbaImage)> = HashMap::new();
+
     for panel in &manifest.spec.panels {
         let Some(poly_px) = shape_to_polygon_px(&panel.shape, scale) else {
+            preview_poly_masks.push((panel.id.clone(), panel.role.clone(), None));
             continue;
         };
         let bounds = polygon_bounds(&poly_px);
@@ -283,6 +670,12 @@ pub fn render_preview_png(manifest: &PreviewManifest, out_path: &Path) -> Result
             }
         }
 
+        let poly_mask_opt = if panel.role.as_deref() == Some("figure") {
+            None
+        } else {
+            Some(rasterize_polygon_mask_px(&poly_px, w, h)?)
+        };
+
         if let Some(slot_id) = &panel.slot_id {
             if let Some(img_path) = manifest.slot_images.get(slot_id) {
                 if Path::new(img_path).exists() {
@@ -295,14 +688,19 @@ pub fn render_preview_png(manifest: &PreviewManifest, out_path: &Path) -> Result
                     )?;
                     if panel.role.as_deref() == Some("figure") {
                         composite_over(&mut canvas, &art);
-                    } else {
-                        let mask = rasterize_polygon_mask_px(&poly_px, w, h)?;
-                        let clipped = apply_mask_to_rgba(&art, &mask);
+                    } else if let Some(ref mask) = poly_mask_opt {
+                        let clipped = apply_mask_to_rgba(&art, mask);
                         composite_over(&mut canvas, &clipped);
+                        if panel.protrusion.is_some()
+                            && manifest.protrusion_masks.contains_key(&panel.id)
+                        {
+                            preview_panel_arts.insert(panel.id.clone(), (gen_bounds, art));
+                        }
                     }
                 }
             }
         }
+        preview_poly_masks.push((panel.id.clone(), panel.role.clone(), poly_mask_opt));
     }
 
     // 2. Panel frames & optional spatial wireframe gizmos (SVG -> resvg)
@@ -395,7 +793,89 @@ pub fn render_preview_png(manifest: &PreviewManifest, out_path: &Path) -> Result
     }
     svg_parts.push("</svg>".to_string());
     let wireframe_rgba = rasterize_svg_rgba(&svg_parts.join("\n"), w, h)?;
-    composite_over(&mut canvas, &wireframe_rgba);
+
+    // 2b. Preview protrusion parity: when cached BiRefNet/SAM3 masks exist on disk,
+    // knock out panel frames and composite white halo + smooth protrusion cutouts in preview too.
+    let len = (w as usize).saturating_mul(h as usize);
+    let mut preview_knockout_alpha = vec![0u8; len];
+    let mut preview_white_halo_alpha = vec![0u8; len];
+    let mut preview_cutouts: Vec<RgbaImage> = Vec::new();
+    let mut has_preview_knockout = false;
+
+    for (panel_idx, panel) in manifest.spec.panels.iter().enumerate() {
+        let Some(prot) = &panel.protrusion else {
+            continue;
+        };
+        let Some(mask_info) = manifest.protrusion_masks.get(&panel.id) else {
+            continue;
+        };
+        let Some((gen_bounds, art_rgba)) = preview_panel_arts.get(&panel.id) else {
+            continue;
+        };
+        let Some(poly_mask) = preview_poly_masks[panel_idx].2.as_ref() else {
+            continue;
+        };
+        let mut all_neighbors = BinaryMask::empty(w, h);
+        for (other_id, other_role, other_poly_opt) in &preview_poly_masks {
+            if other_id == &panel.id || other_role.as_deref() == Some("figure") {
+                continue;
+            }
+            if let Some(other_poly) = other_poly_opt {
+                for (dst, &src) in all_neighbors.data.iter_mut().zip(other_poly.data.iter()) {
+                    if src != 0 {
+                        *dst = 255;
+                    }
+                }
+            }
+        }
+        let halo_px = mask_info
+            .frame_knockout_halo_px
+            .unwrap_or_else(|| (prot.frame_knockout_halo * scale).round().max(2.0) as u32);
+        let computed = compute_protrusion_layers(
+            w,
+            h,
+            art_rgba,
+            poly_mask,
+            &all_neighbors,
+            *gen_bounds,
+            *gen_bounds,
+            halo_px,
+            mask_info.birefnet_mask_path.as_deref(),
+            mask_info.sam3_pawn_mask_path.as_deref(),
+        )?;
+        if computed.has_knockout {
+            has_preview_knockout = true;
+            for i in 0..len {
+                preview_knockout_alpha[i] =
+                    preview_knockout_alpha[i].max(computed.frame_knockout_alpha[i]);
+                preview_white_halo_alpha[i] =
+                    preview_white_halo_alpha[i].max(computed.white_halo_alpha[i]);
+            }
+        }
+        preview_cutouts.push(computed.cutout_rgba);
+    }
+
+    if has_preview_knockout {
+        let mut halo_layer = RgbaImage::new(w, h);
+        for y in 0..h {
+            let row = (y as usize) * (w as usize);
+            for x in 0..w {
+                let a = preview_white_halo_alpha[row + (x as usize)];
+                if a > 0 {
+                    halo_layer.put_pixel(x, y, Rgba([255, 255, 255, a]));
+                }
+            }
+        }
+        composite_over(&mut canvas, &halo_layer);
+        let inv_ko: Vec<u8> = preview_knockout_alpha.iter().map(|&v| 255 - v).collect();
+        let masked_frames = apply_alpha_mask_to_rgba(&wireframe_rgba, &inv_ko);
+        composite_over(&mut canvas, &masked_frames);
+    } else {
+        composite_over(&mut canvas, &wireframe_rgba);
+    }
+    for cutout in &preview_cutouts {
+        composite_over(&mut canvas, cutout);
+    }
 
     // 3. SFX RGBA overlays
     for sfx in &manifest.spec.sfx {
@@ -544,8 +1024,9 @@ fn compose_five_layer_document(
     let mut sfx_and_figure_nodes: Vec<PsdNode> = Vec::new();
     let mut frame_nodes: Vec<PsdNode> = Vec::new();
 
-    let mut total_frame_knockout_mask = BinaryMask::empty(w, h);
-    let mut total_white_halo_mask = BinaryMask::empty(w, h);
+    let len = (w as usize).saturating_mul(h as usize);
+    let mut total_frame_knockout_alpha = vec![0u8; len];
+    let mut total_white_halo_alpha = vec![0u8; len];
     let mut has_any_knockout = false;
 
     // Precompute polygon masks for all non-figure panels so protrusion micro-intrusion
@@ -589,8 +1070,9 @@ fn compose_five_layer_document(
             let figure_rgba = if let Some(prot) = &panel.protrusion {
                 if let Some(p) = &prot.birefnet_mask_path {
                     if Path::new(p).exists() {
-                        let fg = load_mask_in_bounds(p, panel.generation_bounds_px, w, h)?;
-                        apply_mask_to_rgba(&art_rgba, &fg)
+                        let fg_alpha =
+                            load_alpha_mask_in_bounds(p, panel.generation_bounds_px, w, h)?;
+                        decontaminate_cutout_edge_rgb(&art_rgba, &fg_alpha)
                     } else {
                         art_rgba
                     }
@@ -638,86 +1120,49 @@ fn compose_five_layer_document(
             }],
         });
 
-        // Partial breakout (`protrusion`): compute foreground ∩ sam3 ∩ (allowed_band \ panel_interior)
+        // Partial breakout (`protrusion`): smooth 8-bit BiRefNet/SAM3 matte + SDF anti-aliased halo
         if let Some(prot) = &panel.protrusion {
-            let allowed_band = rasterize_rect_mask_px(prot.allowed_bounds_px, w, h);
-            let birefnet_fg = match &prot.birefnet_mask_path {
-                Some(p) if Path::new(p).exists() => {
-                    load_mask_in_bounds(p, panel.generation_bounds_px, w, h)?
-                }
-                _ => BinaryMask::from_rgba_alpha(&art_rgba, 128),
-            };
-            let sam3_opt = match &prot.sam3_pawn_mask_path {
-                Some(p) if Path::new(p).exists() => {
-                    Some(load_mask_in_bounds(p, panel.generation_bounds_px, w, h)?)
-                }
-                _ => None,
-            };
-            let full_fg = match &sam3_opt {
-                Some(sam3) => birefnet_fg.intersect(sam3)?,
-                None => birefnet_fg.clone(),
-            };
-            let mut cutout_mask = extract_protrusion_cutout(
-                &poly_mask,
-                &allowed_band,
-                &birefnet_fg,
-                sam3_opt.as_ref(),
-            )?;
-
-            // Clip shallow micro-intrusions (< 4.5% page width or < 2.5% of neighbor panel area)
-            // cleanly outside neighbor panel borders so accidental ear/hair slivers do not look
-            // like cutout debris poking into the upper/adjacent panel, while intentional deep
-            // cross-panel breakouts remain untouched.
-            let min_penetration_px = (w as f64) * 0.045;
-            let border_guard_px = ((w as f64) * 0.003).round().max(2.0) as u32;
+            let mut all_neighbors = BinaryMask::empty(w, h);
             for (other_id, other_role, other_poly_opt) in &precomputed_poly_masks {
                 if other_id == &panel.id || other_role.as_deref() == Some("figure") {
                     continue;
                 }
-                let Some(other_poly) = other_poly_opt else {
-                    continue;
-                };
-                let intrusion = cutout_mask.intersect(other_poly)?;
-                let intrusion_stats = intrusion.stats();
-                if intrusion_stats.foreground_pixels == 0 {
-                    continue;
-                }
-                let other_stats = other_poly.stats();
-                let area_share = (intrusion_stats.foreground_pixels as f64)
-                    / (other_stats.foreground_pixels.max(1) as f64);
-                let penetration_px = intrusion_stats
-                    .normalized_bbox
-                    .map(|bb| {
-                        let iw = (bb[2] - bb[0]) * (w as f64);
-                        let ih = (bb[3] - bb[1]) * (h as f64);
-                        iw.min(ih)
-                    })
-                    .unwrap_or(0.0);
-                if area_share < 0.025 || penetration_px < min_penetration_px {
-                    let guarded_other = other_poly.dilate(border_guard_px);
-                    cutout_mask = cutout_mask.subtract(&guarded_other)?;
+                if let Some(other_poly) = other_poly_opt {
+                    for (dst, &src) in all_neighbors.data.iter_mut().zip(other_poly.data.iter()) {
+                        if src != 0 {
+                            *dst = 255;
+                        }
+                    }
                 }
             }
 
-            let halo_mask = cutout_mask.dilate(prot.frame_knockout_halo_px);
-            // White halo strictly surrounds the exterior breakout silhouette without slicing
-            // inward across the subject's own face/hair/limbs or the owning panel's interior.
-            let white_halo_mask = halo_mask.subtract(&full_fg)?.subtract(&poly_mask)?;
-            // Bridge the subject cutout 2px inward along the breakout seam so limbs/ears/hair
-            // cross the knocked-out frame stroke continuously with zero 1px seam gap.
-            let seam_bridge = full_fg.intersect(&cutout_mask.dilate(2))?;
-            let render_cutout_mask = cutout_mask.union(&seam_bridge)?;
-            let cutout_rgba = apply_mask_to_rgba(&art_rgba, &render_cutout_mask);
-            if halo_mask.data.iter().any(|&v| v != 0) {
+            let computed = compute_protrusion_layers(
+                w,
+                h,
+                &art_rgba,
+                &poly_mask,
+                &all_neighbors,
+                prot.allowed_bounds_px,
+                panel.generation_bounds_px,
+                prot.frame_knockout_halo_px,
+                prot.birefnet_mask_path.as_deref(),
+                prot.sam3_pawn_mask_path.as_deref(),
+            )?;
+
+            if computed.has_knockout {
                 has_any_knockout = true;
-                total_frame_knockout_mask = total_frame_knockout_mask.union(&halo_mask)?;
-                total_white_halo_mask = total_white_halo_mask.union(&white_halo_mask)?;
+                for i in 0..len {
+                    total_frame_knockout_alpha[i] =
+                        total_frame_knockout_alpha[i].max(computed.frame_knockout_alpha[i]);
+                    total_white_halo_alpha[i] =
+                        total_white_halo_alpha[i].max(computed.white_halo_alpha[i]);
+                }
             }
             sfx_and_figure_nodes.push(PsdNode::PixelLayer {
                 name: format!("protrusion_{}", panel.id),
                 top: 0,
                 left: 0,
-                image: cutout_rgba,
+                image: computed.cutout_rgba,
                 mask: None,
                 visible: true,
                 opacity: 255,
@@ -725,10 +1170,10 @@ fn compose_five_layer_document(
         }
     }
 
-    // --- 4. Panel_Frames (independent frame strokes + non-destructive knockout layer mask & white halo) ---
-    let frame_knockout_mask = if has_any_knockout {
-        // White (255) keeps frame visible; Black (0) non-destructively knocks out halo intersection
-        Some(total_frame_knockout_mask.invert())
+    // --- 4. Panel_Frames (independent frame strokes + non-destructive 8-bit knockout layer mask & anti-aliased white halo) ---
+    let frame_knockout_alpha_inv: Option<Vec<u8>> = if has_any_knockout {
+        // White (255) keeps frame visible; Black (0) non-destructively knocks out halo intersection (smooth 8-bit AA)
+        Some(total_frame_knockout_alpha.iter().map(|&v| 255 - v).collect())
     } else {
         None
     };
@@ -736,9 +1181,11 @@ fn compose_five_layer_document(
     if has_any_knockout {
         let mut halo_layer = RgbaImage::new(w, h);
         for y in 0..h {
+            let row = (y as usize) * (w as usize);
             for x in 0..w {
-                if total_white_halo_mask.get(x, y) {
-                    halo_layer.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+                let a = total_white_halo_alpha[row + (x as usize)];
+                if a > 0 {
+                    halo_layer.put_pixel(x, y, Rgba([255, 255, 255, a]));
                 }
             }
         }
@@ -777,8 +1224,8 @@ fn compose_five_layer_document(
         composite_over(&mut frame_stroke_combined, &stroke_rgba);
     }
 
-    if let Some(ref mask) = frame_knockout_mask {
-        let masked_frames = apply_mask_to_rgba(&frame_stroke_combined, mask);
+    if let Some(ref mask_alpha) = frame_knockout_alpha_inv {
+        let masked_frames = apply_alpha_mask_to_rgba(&frame_stroke_combined, mask_alpha);
         composite_over(&mut merged, &masked_frames);
     } else {
         composite_over(&mut merged, &frame_stroke_combined);
@@ -791,9 +1238,14 @@ fn compose_five_layer_document(
             top: 0,
             left: 0,
             image: frame_stroke_combined,
-            mask: frame_knockout_mask
-                .as_ref()
-                .map(|m| LayerMaskSpec::from_binary_mask(m, 255)),
+            mask: frame_knockout_alpha_inv.map(|data| LayerMaskSpec {
+                top: 0,
+                left: 0,
+                bottom: h as i32,
+                right: w as i32,
+                default_color: 255,
+                data,
+            }),
             visible: true,
             opacity: 255,
         },
@@ -806,16 +1258,21 @@ fn compose_five_layer_document(
         }
     }
 
+    let sfx_tone_mode = match manifest.tone_mode {
+        ToneMode::Color => ToneMode::Color,
+        ToneMode::Grayscale | ToneMode::Halftone => ToneMode::Grayscale,
+    };
+
     for sfx in &manifest.sfx_items {
-        let sfx_rgba = if let Some(img_path) = &sfx.image_path {
+        let mut sfx_rgba = if let Some(img_path) = &sfx.image_path {
             if Path::new(img_path).exists() {
-                load_and_place_image_in_bounds(img_path, sfx.bounds_px, w, h, ToneMode::Color)?
+                load_and_place_image_in_bounds(img_path, sfx.bounds_px, w, h, sfx_tone_mode)?
             } else {
                 RgbaImage::new(w, h)
             }
         } else if let Some(svg) = &sfx.glyph_svg {
             let backdrop_luma = sample_mean_luma_in_bounds(&merged, sfx.bounds_px);
-            render_sfx_rgba_from_svg_styled(
+            let mut rendered = render_sfx_rgba_from_svg_styled(
                 svg,
                 w,
                 h,
@@ -824,10 +1281,17 @@ fn compose_five_layer_document(
                 sfx.halo_style,
                 Some(backdrop_luma),
                 sfx.allow_auto_invert,
-            )?
+            )?;
+            if sfx_tone_mode != ToneMode::Color {
+                apply_tone_mode(&mut rendered, sfx_tone_mode);
+            }
+            rendered
         } else {
             RgbaImage::new(w, h)
         };
+        if sfx_tone_mode != ToneMode::Color && sfx.image_path.is_none() && sfx.glyph_svg.is_none() {
+            apply_tone_mode(&mut sfx_rgba, sfx_tone_mode);
+        }
         composite_over(&mut merged, &sfx_rgba);
         sfx_and_figure_nodes.insert(
             0,
@@ -1391,5 +1855,209 @@ mod tests {
         // Inner dark rim 2px outside center box should be dark, NOT flat white sticker
         let rim_px = inverted.get_pixel(22, 32).0;
         assert!(rim_px[0] < 40 && rim_px[3] > 150, "expected thin dark rim, got {rim_px:?}");
+    }
+
+    #[test]
+    fn protrusion_emits_smooth_8bit_aa_halo_and_psd_mask_and_preserves_gutter_straddling_head() {
+        let tmp = env::temp_dir().join(format!(
+            "guruguru_protrusion_gutter_aa_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let top_l_path = tmp.join("top_l.png");
+        let top_r_path = tmp.join("top_r.png");
+        let bot_art_path = tmp.join("bot_art.png");
+        let bot_mask_path = tmp.join("bot_fg.png");
+
+        RgbaImage::from_pixel(75, 70, Rgba([20, 40, 120, 255]))
+            .save(&top_l_path)
+            .unwrap();
+        RgbaImage::from_pixel(75, 70, Rgba([20, 120, 60, 255]))
+            .save(&top_r_path)
+            .unwrap();
+
+        // Lower panel y=90..190, overscan y=66..190 (pokes 14px = 7.0% width into TWO upper panels straddling x=100 gutter!)
+        let mut bot_art = RgbaImage::from_pixel(160, 124, Rgba([40, 40, 40, 255]));
+        let mut bot_fg = image::GrayImage::from_pixel(160, 124, image::Luma([0]));
+        // Draw a curved head circle centered at local (80, 24) radius 20 (straddles vertical gutter between x=95 and x=105)
+        for y in 0..124u32 {
+            for x in 0..160u32 {
+                let dx = (x as f32) - 80.0;
+                let dy = (y as f32) - 24.0;
+                if dx * dx + dy * dy <= 20.0 * 20.0 || (x >= 65 && x <= 95 && y >= 24) {
+                    bot_art.put_pixel(x, y, Rgba([225, 45, 45, 255]));
+                    bot_fg.put_pixel(x, y, image::Luma([255]));
+                }
+            }
+        }
+        bot_art.save(&bot_art_path).unwrap();
+        bot_fg.save(&bot_mask_path).unwrap();
+
+        let manifest = PsdExportManifest {
+            width_px: 200,
+            height_px: 200,
+            dpi: 350,
+            tone_mode: ToneMode::Color,
+            panels: vec![
+                PsdPanelSpec {
+                    id: "upper_left".to_string(),
+                    polygon_points_px: vec![
+                        [20.0, 10.0],
+                        [95.0, 10.0],
+                        [95.0, 80.0],
+                        [20.0, 80.0],
+                    ],
+                    generation_bounds_px: [20.0, 10.0, 95.0, 80.0],
+                    art_image_path: Some(top_l_path.to_string_lossy().to_string()),
+                    frame_stroke_svg: None,
+                    role: None,
+                    protrusion: None,
+                },
+                PsdPanelSpec {
+                    id: "upper_right".to_string(),
+                    polygon_points_px: vec![
+                        [105.0, 10.0],
+                        [180.0, 10.0],
+                        [180.0, 80.0],
+                        [105.0, 80.0],
+                    ],
+                    generation_bounds_px: [105.0, 10.0, 180.0, 80.0],
+                    art_image_path: Some(top_r_path.to_string_lossy().to_string()),
+                    frame_stroke_svg: None,
+                    role: None,
+                    protrusion: None,
+                },
+                PsdPanelSpec {
+                    id: "lower".to_string(),
+                    polygon_points_px: vec![
+                        [20.0, 90.0],
+                        [180.0, 90.0],
+                        [180.0, 190.0],
+                        [20.0, 190.0],
+                    ],
+                    generation_bounds_px: [20.0, 66.0, 180.0, 190.0],
+                    art_image_path: Some(bot_art_path.to_string_lossy().to_string()),
+                    frame_stroke_svg: None,
+                    role: None,
+                    protrusion: Some(PsdProtrusionSpec {
+                        allowed_bounds_px: [20.0, 66.0, 180.0, 190.0],
+                        frame_knockout_halo_px: 5,
+                        birefnet_mask_path: Some(bot_mask_path.to_string_lossy().to_string()),
+                        sam3_pawn_mask_path: None,
+                    }),
+                },
+            ],
+            sfx_items: vec![],
+            balloons: vec![],
+            texts: vec![],
+        };
+
+        let (merged, tree) = compose_five_layer_document(&manifest).unwrap();
+        // Gutter-straddling head poking into upper_left (90, 74) and upper_right (110, 74) MUST be preserved!
+        let left_head = merged.get_pixel(90, 74).0;
+        let right_head = merged.get_pixel(110, 74).0;
+        assert!(
+            left_head[0] > 180 && left_head[2] < 70,
+            "Expected gutter-straddling head preserved in upper_left, got {left_head:?}"
+        );
+        assert!(
+            right_head[0] > 180 && right_head[2] < 70,
+            "Expected gutter-straddling head preserved in upper_right, got {right_head:?}"
+        );
+
+        // Verify Panel_Frames has smooth 8-bit anti-aliased values (0 < v < 255) on both halo layer & knockout mask
+        let mut saw_aa_halo = false;
+        let mut saw_aa_mask = false;
+        for node in &tree {
+            if let PsdNode::Group { name, children, .. } = node {
+                if name == "Panel_Frames" {
+                    for child in children {
+                        if let PsdNode::PixelLayer { name: lname, image, mask, .. } = child {
+                            if lname == "frame_knockout_halo" {
+                                saw_aa_halo = image.pixels().any(|p| p.0[3] > 0 && p.0[3] < 255);
+                            }
+                            if lname == "panel_frames_strokes" {
+                                if let Some(m) = mask {
+                                    saw_aa_mask = m.data.iter().any(|&v| v > 0 && v < 255);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_aa_halo, "Expected smooth 8-bit anti-aliased alpha in frame_knockout_halo");
+        assert!(saw_aa_mask, "Expected smooth 8-bit anti-aliased values in panel_frames_strokes mask");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sfx_dark_soft_glow_inverts_and_halftone_keeps_sfx_monochrome() {
+        let mut glyph_fg = RgbaImage::new(64, 64);
+        for y in 24..40 {
+            for x in 24..40 {
+                glyph_fg.put_pixel(x, y, Rgba([18, 18, 18, 255]));
+            }
+        }
+        let soft = crate::postprocess::apply_styled_halo_to_sfx(
+            &glyph_fg,
+            "#ffffff",
+            8,
+            SfxHaloStyle::SoftGlow,
+            Some(35.0),
+            true,
+        )
+        .unwrap();
+        // Dark ink on dark backdrop (< 115 luma) MUST invert to bright white for readability
+        let center_px = soft.get_pixel(32, 32).0;
+        assert!(
+            center_px[0] > 220 && center_px[1] > 220 && center_px[2] > 220,
+            "Expected inverted bright stroke in dark SoftGlow, got {center_px:?}"
+        );
+        // Dark inner rim at 2px outside stroke improves contrast
+        let rim_px = soft.get_pixel(22, 32).0;
+        assert!(
+            rim_px[0] < 60 && rim_px[3] > 100,
+            "Expected dark inner rim on dark SoftGlow, got {rim_px:?}"
+        );
+
+        // Halftone document export MUST convert colored SFX assets to monochrome grayscale (r == g == b)
+        let tmp = env::temp_dir().join(format!("guruguru_sfx_halftone_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let sfx_path = tmp.join("colored_sfx.png");
+        let mut colored_sfx = RgbaImage::new(40, 40);
+        for y in 10..30 {
+            for x in 10..30 {
+                colored_sfx.put_pixel(x, y, Rgba([220, 40, 40, 255]));
+            }
+        }
+        colored_sfx.save(&sfx_path).unwrap();
+
+        let manifest = PsdExportManifest {
+            width_px: 100,
+            height_px: 100,
+            dpi: 350,
+            tone_mode: ToneMode::Halftone,
+            panels: vec![],
+            sfx_items: vec![PsdSfxSpec {
+                id: "sfx_red".to_string(),
+                image_path: Some(sfx_path.to_string_lossy().to_string()),
+                glyph_svg: None,
+                bounds_px: [20.0, 20.0, 60.0, 60.0],
+                halo_color: "#ffffff".to_string(),
+                halo_radius_px: 4,
+                halo_style: SfxHaloStyle::Solid,
+                allow_auto_invert: true,
+            }],
+            balloons: vec![],
+            texts: vec![],
+        };
+        let (merged, _tree) = compose_five_layer_document(&manifest).unwrap();
+        let px = merged.get_pixel(40, 40).0;
+        assert_eq!(px[0], px[1], "Expected grayscale R==G in halftone SFX, got {px:?}");
+        assert_eq!(px[1], px[2], "Expected grayscale G==B in halftone SFX, got {px:?}");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -192,6 +192,72 @@ impl BinaryMask {
         }
     }
 
+    /// Returns pixel indices (`y * width + x`) for each 8-connected foreground component.
+    pub fn connected_components(&self) -> Vec<Vec<usize>> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let len = w.saturating_mul(h);
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut visited = vec![false; len];
+        let mut components = Vec::new();
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+
+        for sy in 0..h {
+            for sx in 0..w {
+                let start_idx = sy * w + sx;
+                if visited[start_idx] || self.data[start_idx] == 0 {
+                    continue;
+                }
+                visited[start_idx] = true;
+                stack.push((sx, sy));
+                let mut comp = Vec::new();
+                while let Some((cx, cy)) = stack.pop() {
+                    let cidx = cy * w + cx;
+                    comp.push(cidx);
+                    let y0 = cy.saturating_sub(1);
+                    let y1 = (cy + 1).min(h - 1);
+                    let x0 = cx.saturating_sub(1);
+                    let x1 = (cx + 1).min(w - 1);
+                    for ny in y0..=y1 {
+                        let row = ny * w;
+                        for nx in x0..=x1 {
+                            let nidx = row + nx;
+                            if !visited[nidx] && self.data[nidx] != 0 {
+                                visited[nidx] = true;
+                                stack.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+                components.push(comp);
+            }
+        }
+        components
+    }
+
+    /// Removes 8-connected foreground speckle components strictly smaller than `min_pixels`.
+    /// Guarantees `self.remove_small_components(k) ⊆ self` and `k <= 1` returns an exact clone.
+    pub fn remove_small_components(&self, min_pixels: usize) -> Self {
+        if self.width == 0 || self.height == 0 || min_pixels <= 1 {
+            return self.clone();
+        }
+        let mut out = vec![0u8; self.data.len()];
+        for comp in self.connected_components() {
+            if comp.len() >= min_pixels {
+                for idx in comp {
+                    out[idx] = 255;
+                }
+            }
+        }
+        Self {
+            width: self.width,
+            height: self.height,
+            data: out,
+        }
+    }
+
     /// Computes the exact squared Euclidean pixel distance from every pixel to the nearest
     /// foreground (`!= 0`) pixel using the O(W * H) 2-pass Felzenszwalb-Huttenlocher EDT.
     /// Returns `f64::INFINITY` for every pixel when the mask has no foreground pixels.
@@ -485,6 +551,23 @@ mod tests {
             prop_assert!(ab.is_subset_of(&b));
             prop_assert_eq!(a.intersect(&a).unwrap(), a);
         }
+
+        #[test]
+        fn prop_remove_small_components_invariants(
+            mask in mask_strategy(65, 65),
+            min_px in 0usize..=24
+        ) {
+            let filtered = mask.remove_small_components(min_px);
+            prop_assert_eq!(filtered.width, mask.width);
+            prop_assert_eq!(filtered.height, mask.height);
+            prop_assert!(filtered.is_subset_of(&mask));
+            if min_px <= 1 {
+                prop_assert_eq!(&filtered, &mask);
+            }
+            for comp in filtered.connected_components() {
+                prop_assert!(comp.len() >= min_px.max(1));
+            }
+        }
     }
 
     #[test]
@@ -504,6 +587,8 @@ mod tests {
             assert!(m.is_subset_of(&d3));
             let inter = m.intersect(&d3).unwrap();
             assert_eq!(inter, m);
+            let clean = m.remove_small_components(2);
+            assert!(clean.is_subset_of(&m));
         }
     }
 

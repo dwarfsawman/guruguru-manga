@@ -49,6 +49,8 @@ flowchart LR
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
 | `readingDirection` | `rtl` \| `ltr`                                                                                                                                           | `create-project --dir`                            |
 | `castTier`         | `principal` \| `supporting` \| `mob`                                                                                                                     | `upsert-cast --tier`                              |
+| `castArchetype`    | `human` \| `mecha` \| `creature` \| `object`                                                                                                             | `upsert-cast --archetype`                         |
+| `telecomStyle`     | `telecom` \| `machine` \| `normal`                                                                                                                       | `upsert-cast --telecom-style`                     |
 | `referenceRole`    | `front_face` \| `full_body` \| `turnaround_front` \| `turnaround_side` \| `turnaround_back` \| `expressions` \| `background_anchor` \| `prop` \| `style` | `prepare-references --role`                       |
 | `visualScale`      | `small` \| `medium` \| `large` \| `splash`（任意 `requiredRole: "figure"`）                                                                              | `match-layouts` 需要 JSON                         |
 | `shotScale`        | `closeup` \| `medium` \| `wide` \| `establishing`（解除は `none`）                                                                                       | `update-panel --shot-scale`                       |
@@ -72,7 +74,7 @@ flowchart LR
 - **1 ページのコマ数**: 対応範囲 `1〜6` コマ、推奨 `3〜5` コマ。
 - **1 吹き出し文字数**: 推奨 `4〜28` 文字、`34` 文字以上で自動的に連結吹き出し（`compound`）化、1 ページ総文字数上限 `900` 文字。
 - **`fontSize`**: 既定 `0.022`、許容範囲 `0.012〜0.2`。未配置（`unplacedBalloonIds` 非空）時の段階縮小順は `0.0185` → `0.016` → `0.014` → `0.012`（3 吹き出し密集コマでは同一コマ内の兄弟吹き出しも `0.016` へ揃えると綺麗に収まる）。
-- **背景アンカー既定キー**: `upsert-section --bg-anchors "establishing=<bgSlotId>"`（`default` ではなく `establishing`）。`update-panel --view-tag` は背景アンカー視点キー（`establishing` / `reverse` 等）に使い、コマ内の具体アクションは `upsert-pawn --pose` に記述する。
+- **背景アンカー既定キーと `sceneNote`**: `upsert-section --bg-anchors "establishing=<bgSlotId>"`（`default` ではなく `establishing`）。`update-panel --view-tag` は背景アンカー視点キー（`establishing` / `reverse` 等）に、`--scene-note`（最大 400 字）は風景・情景コマの描写フォーカスに使い、キャラ個別の動きは `upsert-pawn --pose` に記述する。`upsert-section --props` は最大 12 件まで登録でき、各コマへは最大 2 件がコンパイルされる。
 - **出力抑制 `--compact`**: `create-project` / `upsert-cast` / `upsert-section` / `get-page` 等では `--compact` を付けると長大な `fountainSource` や `diff` を省略した軽量 JSON が返る。
 
 ### 0-2. 内蔵プリセット一覧（1〜6 コマ）・斜め/自由コマ割り・`figure` スロット規約
@@ -445,7 +447,7 @@ bun run cli auto-balloons --project alice_e01 --page p19 --expected-version 9 --
 | `monitor` / `machine` | 控えめ角丸（`roundRect`）  | 常に抑止                                                                         | HUD・モニター表示・機械音声              |
 | `thought`             | 雲形＋3連小円（`thought`） | 話者方向 3 連丸                                                                  | モノローグ・心の声                       |
 
-- **ルビ記法とコードネーム保護**: 明示パイプ `｜人工衛星《サテライト》` は任意ルビに対応。暗黙漢字ルビ `漢字《かんじ》` はかな表記のみに限定されるため、`企業連合《AEGIS》` や `機動兵器《WHITE RABBIT》`・`《生命維持限界》` は誤ルビ化されず通常括弧のまま保持される。また英単語（`ALICE//REBOOT`, `WHITE RABBIT`, `AEGIS`, `RED QUEEN`）は語中分割されず、`RED QUEEN` のような複数語英字フレーズでも縦中横混在を起こさない。
+- **ルビ記法とコードネーム保護**: 明示パイプ `｜人工衛星《サテライト》` / `｜機械知性群《ナイトメア》` / `｜企業連合《AEGIS》` はカタカナ・英字含む任意ルビに対応。暗黙漢字ルビ `漢字《ひらがな》` はひらがな表記のみに限定されるため、パイプ無しの `機械知性群《ナイトメア》` や `企業連合《AEGIS》`・`機動兵器《WHITE RABBIT》`・`《生命維持限界》` は誤ルビ化（および `dialogue.txt` からの消失）されず通常括弧のまま保持される。また英単語や HUD 複合トークン（`ALICE//REBOOT`, `WHITE RABBIT`, `AEGIS`, `RED QUEEN`, `SEC-09`, `23:59`, `98.4%`）は語中分割されず、`RED QUEEN` のような複数語英字フレーズでも縦中横混在を起こさない。
 - **話者ラベル（`speakerLabel`）**: 未登録キャストや画面外通信（`ゲン（通信）`, `男の声（記憶）`, `AEGIS兵（拡声）` 等）は `speakerCastId` を省略（または `null`）しつつ `speakerLabel` を必ず設定すると、`export-dialogue`（`.txt` / `.json`）に話者名が欠落なく出力される。
 - **任意位置ヒント**: 最終ページの `END OF EPISODE 1` を RTL 出口の左下に固定したい場合などは、item に `"preferredCenter": [0.22, 1.33]` を指定できる。
 - **未配置・逆流・過密チェック**: `auto-balloons` 内部で未配置・兄弟フォント極小化・**読み順逆流（上下逆流・右戻り）**・**過密占有率（`rectCov >= 48%`）**・SFX/顔コア重複を自動検出し、`0.022 → 0.019 → 0.0165 → 0.0145 → 0.0125` の段階縮小および右上→左下ガイド優先位置リトライを自動実行します。それでも解消しない場合のみ `outcome.unplacedBalloonIds` または `outcome.diagnostics`（`balloon-reading-order-reversal`, `panel-overcrowded`, `balloon-face-overlap`, `balloon-sfx-overlap`）へ警告が返るため、セリフ短縮・別コマ分割・広いプリセット選定で対処してください。また `generate-panel` で得た SAM3 顔回避ゾーンと各ポーン頭部領域は自動結合されます。

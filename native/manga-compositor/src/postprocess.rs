@@ -274,7 +274,7 @@ pub fn apply_styled_halo_to_sfx(
 ) -> Result<RgbaImage, String> {
     let effective_style = match style {
         SfxHaloStyle::Auto => {
-            if backdrop_luma.unwrap_or(180.0) < 100.0 && allow_auto_invert {
+            if backdrop_luma.unwrap_or(180.0) < 115.0 && allow_auto_invert {
                 SfxHaloStyle::ThinInvert
             } else {
                 SfxHaloStyle::Solid
@@ -285,32 +285,96 @@ pub fn apply_styled_halo_to_sfx(
 
     match effective_style {
         SfxHaloStyle::None => Ok(foreground.clone()),
-        SfxHaloStyle::Solid => apply_halo_behind_rgba(foreground, halo_hex, halo_radius_px),
+        SfxHaloStyle::Solid => apply_halo_behind_rgba_adaptive(
+            foreground,
+            halo_hex,
+            halo_radius_px,
+            backdrop_luma,
+            allow_auto_invert,
+        ),
         SfxHaloStyle::SoftGlow => {
             let (w, h) = foreground.dimensions();
-            if halo_radius_px == 0 {
-                return Ok(foreground.clone());
-            }
-            let fg_mask = BinaryMask::from_rgba_alpha(foreground, 32);
-            let dist_sq = fg_mask.distance_squared_map();
             let halo_rgb = parse_hex_rgb(halo_hex);
+            let dark_invert = backdrop_luma.unwrap_or(180.0) < 115.0 && allow_auto_invert;
+            let effective_fg = if dark_invert {
+                let mut inv = foreground.clone();
+                for p in inv.pixels_mut() {
+                    if p.0[3] > 0 {
+                        let lum = 0.299 * (p.0[0] as f32)
+                            + 0.587 * (p.0[1] as f32)
+                            + 0.114 * (p.0[2] as f32);
+                        if lum < 165.0 {
+                            let t = ((165.0 - lum) / 85.0).clamp(0.0, 1.0);
+                            p.0[0] = ((p.0[0] as f32) * (1.0 - t) + (halo_rgb[0] as f32) * t)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            p.0[1] = ((p.0[1] as f32) * (1.0 - t) + (halo_rgb[1] as f32) * t)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            p.0[2] = ((p.0[2] as f32) * (1.0 - t) + (halo_rgb[2] as f32) * t)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+                inv
+            } else {
+                foreground.clone()
+            };
+            if halo_radius_px == 0 {
+                return Ok(effective_fg);
+            }
+            let fg_mask = BinaryMask::from_rgba_alpha(&effective_fg, 32);
+            let dist_sq = fg_mask.distance_squared_map();
             let outer_r = (halo_radius_px.max(2) as f64) * 1.45;
             let outer_r_sq = outer_r * outer_r;
+            let inner_rim_r = 2.2f64;
             let mut out = RgbaImage::new(w, h);
             for y in 0..h {
                 let row = (y as usize) * (w as usize);
                 for x in 0..w {
                     let d2 = dist_sq[row + (x as usize)];
                     if d2 <= outer_r_sq {
-                        let t = (1.0 - d2.sqrt() / outer_r).clamp(0.0, 1.0);
-                        let alpha = (t * t * 215.0).round().clamp(0.0, 255.0) as u8;
-                        if alpha > 0 {
-                            out.put_pixel(x, y, Rgba([halo_rgb[0], halo_rgb[1], halo_rgb[2], alpha]));
+                        let d = d2.sqrt();
+                        if dark_invert && d <= inner_rim_r + 0.8 {
+                            let rim_cov = ((inner_rim_r + 0.8 - d) / 1.0).clamp(0.0, 1.0);
+                            let t_glow =
+                                (1.0 - (d - inner_rim_r).max(0.0) / (outer_r - inner_rim_r).max(1.0))
+                                    .clamp(0.0, 1.0);
+                            let glow_a = t_glow * t_glow * 215.0;
+                            let rim_a = rim_cov * 235.0;
+                            let alpha = rim_a.max(glow_a).round().clamp(0.0, 255.0) as u8;
+                            if alpha > 0 {
+                                let mix = (rim_a / (rim_a + glow_a * (1.0 - rim_cov) + 1e-6))
+                                    .clamp(0.0, 1.0);
+                                let r = (11.0 * mix + (halo_rgb[0] as f64) * (1.0 - mix))
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                                let g = (15.0 * mix + (halo_rgb[1] as f64) * (1.0 - mix))
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                                let b = (25.0 * mix + (halo_rgb[2] as f64) * (1.0 - mix))
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                                out.put_pixel(x, y, Rgba([r, g, b, alpha]));
+                            }
+                        } else {
+                            let start_r = if dark_invert { inner_rim_r } else { 0.0 };
+                            let t = (1.0 - (d - start_r).max(0.0) / (outer_r - start_r).max(1.0))
+                                .clamp(0.0, 1.0);
+                            let alpha = (t * t * 215.0).round().clamp(0.0, 255.0) as u8;
+                            if alpha > 0 {
+                                out.put_pixel(
+                                    x,
+                                    y,
+                                    Rgba([halo_rgb[0], halo_rgb[1], halo_rgb[2], alpha]),
+                                );
+                            }
                         }
                     }
                 }
             }
-            composite_over(&mut out, foreground);
+            composite_over(&mut out, &effective_fg);
             Ok(out)
         }
         SfxHaloStyle::ThinInvert => {
@@ -322,10 +386,17 @@ pub fn apply_styled_halo_to_sfx(
                     let lum = 0.299 * (p.0[0] as f32)
                         + 0.587 * (p.0[1] as f32)
                         + 0.114 * (p.0[2] as f32);
-                    if lum < 85.0 {
-                        p.0[0] = halo_rgb[0];
-                        p.0[1] = halo_rgb[1];
-                        p.0[2] = halo_rgb[2];
+                    if lum < 170.0 {
+                        let t = ((170.0 - lum) / 90.0).clamp(0.0, 1.0);
+                        p.0[0] = ((p.0[0] as f32) * (1.0 - t) + (halo_rgb[0] as f32) * t)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        p.0[1] = ((p.0[1] as f32) * (1.0 - t) + (halo_rgb[1] as f32) * t)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        p.0[2] = ((p.0[2] as f32) * (1.0 - t) + (halo_rgb[2] as f32) * t)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
                     }
                 }
             }
@@ -335,7 +406,6 @@ pub fn apply_styled_halo_to_sfx(
             let fg_mask = BinaryMask::from_rgba_alpha(&inverted_fg, 32);
             let dist_sq = fg_mask.distance_squared_map();
             let inner_rim_r = ((halo_radius_px / 3).clamp(2, 4)) as f64;
-            let inner_rim_r_sq = inner_rim_r * inner_rim_r + 1e-9;
             let outer_glow_r = (halo_radius_px.max(3) as f64) * 1.25;
             let outer_glow_r_sq = outer_glow_r * outer_glow_r;
             let mut out = RgbaImage::new(w, h);
@@ -343,14 +413,26 @@ pub fn apply_styled_halo_to_sfx(
                 let row = (y as usize) * (w as usize);
                 for x in 0..w {
                     let d2 = dist_sq[row + (x as usize)];
-                    if d2 <= inner_rim_r_sq {
-                        out.put_pixel(x, y, Rgba([11, 15, 25, 240]));
-                    } else if d2 <= outer_glow_r_sq {
-                        let t = (1.0 - (d2.sqrt() - inner_rim_r) / (outer_glow_r - inner_rim_r).max(1.0))
+                    if d2 <= outer_glow_r_sq {
+                        let d = d2.sqrt();
+                        if d <= inner_rim_r + 0.85 {
+                            let rim_cov = ((inner_rim_r + 0.85 - d) / 1.15).clamp(0.0, 1.0);
+                            let rim_a = (rim_cov * 240.0).round().clamp(0.0, 255.0) as u8;
+                            if rim_a > 0 {
+                                out.put_pixel(x, y, Rgba([11, 15, 25, rim_a]));
+                            }
+                        } else {
+                            let t = (1.0
+                                - (d - inner_rim_r) / (outer_glow_r - inner_rim_r).max(1.0))
                             .clamp(0.0, 1.0);
-                        let alpha = (t * t * 95.0).round().clamp(0.0, 255.0) as u8;
-                        if alpha > 0 {
-                            out.put_pixel(x, y, Rgba([halo_rgb[0], halo_rgb[1], halo_rgb[2], alpha]));
+                            let alpha = (t * t * 110.0).round().clamp(0.0, 255.0) as u8;
+                            if alpha > 0 {
+                                out.put_pixel(
+                                    x,
+                                    y,
+                                    Rgba([halo_rgb[0], halo_rgb[1], halo_rgb[2], alpha]),
+                                );
+                            }
                         }
                     }
                 }
@@ -360,6 +442,35 @@ pub fn apply_styled_halo_to_sfx(
         }
         SfxHaloStyle::Auto => unreachable!(),
     }
+}
+
+fn apply_halo_behind_rgba_adaptive(
+    foreground: &RgbaImage,
+    halo_hex: &str,
+    halo_radius_px: u32,
+    backdrop_luma: Option<f32>,
+    allow_auto_invert: bool,
+) -> Result<RgbaImage, String> {
+    let darken_mid_grays = backdrop_luma.unwrap_or(180.0) > 175.0 && allow_auto_invert;
+    let effective_fg = if darken_mid_grays {
+        let mut darkened = foreground.clone();
+        for p in darkened.pixels_mut() {
+            if p.0[3] > 48 {
+                let lum = 0.299 * (p.0[0] as f32)
+                    + 0.587 * (p.0[1] as f32)
+                    + 0.114 * (p.0[2] as f32);
+                if lum > 95.0 && lum < 210.0 {
+                    p.0[0] = ((p.0[0] as f32) * 0.55).round().clamp(0.0, 255.0) as u8;
+                    p.0[1] = ((p.0[1] as f32) * 0.55).round().clamp(0.0, 255.0) as u8;
+                    p.0[2] = ((p.0[2] as f32) * 0.55).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        darkened
+    } else {
+        foreground.clone()
+    };
+    apply_halo_behind_rgba(&effective_fg, halo_hex, halo_radius_px)
 }
 
 pub fn apply_halo_behind_rgba(
@@ -372,13 +483,21 @@ pub fn apply_halo_behind_rgba(
         return Ok(foreground.clone());
     }
     let fg_mask = BinaryMask::from_rgba_alpha(foreground, 32);
-    let dilated = fg_mask.dilate(halo_radius_px);
+    let dist_sq = fg_mask.distance_squared_map();
     let halo_rgb = parse_hex_rgb(halo_hex);
+    let r = halo_radius_px as f64;
+    let max_r_sq = (r + 0.85) * (r + 0.85);
     let mut out = RgbaImage::new(w, h);
     for y in 0..h {
+        let row = (y as usize) * (w as usize);
         for x in 0..w {
-            if dilated.get(x, y) {
-                out.put_pixel(x, y, Rgba([halo_rgb[0], halo_rgb[1], halo_rgb[2], 255]));
+            let d2 = dist_sq[row + (x as usize)];
+            if d2 <= max_r_sq {
+                let a = (((r + 0.75) - d2.sqrt()) / 1.25).clamp(0.0, 1.0);
+                let alpha = (a * 255.0).round() as u8;
+                if alpha > 0 {
+                    out.put_pixel(x, y, Rgba([halo_rgb[0], halo_rgb[1], halo_rgb[2], alpha]));
+                }
             }
         }
     }

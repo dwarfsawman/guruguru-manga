@@ -20,6 +20,14 @@ export type RevisionKind = "txt2img" | "inpaint" | "cutout";
 
 export type CastTier = "principal" | "supporting" | "mob";
 
+export const CAST_ARCHETYPES = [
+  "human",
+  "mecha",
+  "creature",
+  "object",
+] as const;
+export type CastArchetype = (typeof CAST_ARCHETYPES)[number];
+
 /**
  * 事前準備および一貫性メモリで扱う参照スロットの役割（ADR-006）。
  * 三面図は複数立ち姿の混入を防ぐため `turnaround_front` / `turnaround_side` / `turnaround_back` に個別スライスして保持する。
@@ -242,10 +250,33 @@ export interface CastDefinition {
   id: string;
   name: string;
   tier: CastTier;
+  /** 被写体の種別（省略時は appearancePrompt から推論、既定 "human"）。 */
+  archetype?: CastArchetype;
   /** mob を含む全キャストの構造化外見テキスト記述。 */
   appearancePrompt: string;
   /** 話者ごとの吹き出しスタイル・書字方向の一貫性プロファイル（任意）。 */
   voiceProfile?: CastVoiceProfile;
+}
+
+const MECHA_ARCHETYPE_HINT_RE =
+  /\b(mecha|robot|mech|android|drone|spaceship|airship|monolith)\b/i;
+
+/**
+ * キャストの実効種別（human / mecha / creature / object）を決定する。
+ * 明示 `archetype` を最優先し、未指定時のみ汎用キーワードで `"mecha"` を補助推論する。
+ */
+export function resolveEffectiveCastArchetype(
+  cast:
+    Pick<CastDefinition, "archetype" | "appearancePrompt"> | null | undefined,
+): CastArchetype {
+  if (cast?.archetype) return cast.archetype;
+  if (
+    cast?.appearancePrompt &&
+    MECHA_ARCHETYPE_HINT_RE.test(cast.appearancePrompt)
+  ) {
+    return "mecha";
+  }
+  return "human";
 }
 
 export interface CastGateIssue {

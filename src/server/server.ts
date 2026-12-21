@@ -52,6 +52,7 @@ import { auditPageLettering, type LetteringAuditMode } from "./letteringAudit";
 import {
   CommandEngine,
   CommandValidationError,
+  DuplicateConflictError,
   NotFoundError,
   VersionConflictError,
 } from "./commandEngine";
@@ -64,6 +65,7 @@ import {
   exportProjectDialogueTxt,
   exportProjectPdfBytes,
   renderPageSfxAsset,
+  resolveCachedProtrusionMasksForPage,
   resolveCompositorBinary,
 } from "./exportService";
 import { configureFontScanner, listFonts } from "./fonts";
@@ -189,6 +191,17 @@ function buildNotFoundHint(message: string): string {
 }
 
 function errorResponse(err: unknown): Response {
+  if (err instanceof DuplicateConflictError) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: err.message,
+        code: err.code,
+        ...(err.hint ? { hint: err.hint } : {}),
+      },
+      409,
+    );
+  }
   if (err instanceof VersionConflictError) {
     return jsonResponse(
       {
@@ -280,6 +293,7 @@ export function startMangaServer(
   });
 
   const engine = new CommandEngine(store);
+  const startedAt = new Date().toISOString();
   const hostname = options.hostname ?? "127.0.0.1";
   const port = options.port ?? Number(process.env.PORT ?? 5180);
   const development =
@@ -483,6 +497,13 @@ export function startMangaServer(
             service: "guruguru-manga",
             schemaVersion: "0.4.0",
             bunVersion: Bun.version,
+            startedAt,
+            features: [
+              "smooth-protrusion-halo",
+              "composite-project-pk",
+              "scoped-panel-audit",
+              "small-kana-sfx",
+            ],
             compositorAvailable: Boolean(compositorBinPath),
             compositorBinPath: compositorBinPath ?? null,
             photocraftCliAvailable: Boolean(photocraftCli),
@@ -912,7 +933,27 @@ export function startMangaServer(
               const refEntries: CompiledReferenceEntry[] = [];
               let pngBytes: Uint8Array;
               if (providedBytes) {
-                pngBytes = providedBytes;
+                const isPngHeader =
+                  providedBytes.byteLength >= 8 &&
+                  providedBytes[0] === 0x89 &&
+                  providedBytes[1] === 0x50 &&
+                  providedBytes[2] === 0x4e &&
+                  providedBytes[3] === 0x47 &&
+                  providedBytes[4] === 0x0d &&
+                  providedBytes[5] === 0x0a &&
+                  providedBytes[6] === 0x1a &&
+                  providedBytes[7] === 0x0a;
+                if (isPngHeader) {
+                  pngBytes = providedBytes;
+                } else {
+                  try {
+                    pngBytes = await new Bun.Image(providedBytes)
+                      .png({ compressionLevel: 6 })
+                      .bytes();
+                  } catch {
+                    pngBytes = providedBytes;
+                  }
+                }
               } else {
                 const facing =
                   role === "turnaround_back"
@@ -1308,10 +1349,17 @@ export function startMangaServer(
               Math.round(widthPx * page.spec.page.height),
             );
             const drawWireframe = url.searchParams.get("wireframe") !== "0";
+            const protrusionMasks = resolveCachedProtrusionMasksForPage(
+              store,
+              projectId,
+              page.spec,
+              widthPx,
+            );
             const png = await renderSpecPagePreviewPng(page.spec, {
               widthPx,
               compositorBinPath,
               slotImages: resolveSlotImagesForPage(projectId, pageId),
+              protrusionMasks,
               overlaySvg: buildPanelPreviewOverlaySvg(
                 page.spec,
                 widthPx,
@@ -1585,6 +1633,7 @@ export function startMangaServer(
               assetPath: result.assetPath,
               stage: result.stage,
               byteLength: result.bytes.byteLength,
+              pageVersion: result.pageVersion,
             });
           } catch (err) {
             return errorResponse(err);

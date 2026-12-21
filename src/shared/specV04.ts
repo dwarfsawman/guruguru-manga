@@ -169,6 +169,8 @@ export const SpecPanelV04Schema = z.object({
   crop: PanelCropV04Schema.optional(),
   /** このコマで実際に描画する小道具 ReferenceSlot.id または tag（空配列で小道具を明示除外）。 */
   activePropIds: z.array(z.string().min(1)).max(4).optional(),
+  /** 無人エスタブリッシング／情景コマなどで視覚的主題を直接指定する任意の情景メモ。 */
+  sceneNote: z.string().min(1).max(400).optional(),
   subjects: z.array(StagePawnV04Schema).default([]),
   feedbackPins: z.array(FeedbackPinV04Schema).default([]),
   protrusion: ProtrusionSpecV04Schema.nullable().optional(),
@@ -631,12 +633,16 @@ export interface SpecPreflightDiagnostic {
     | "balloon-layout-warning"
     | "balloon-sfx-overlap"
     | "balloon-face-overlap"
+    | "balloon-overlap"
+    | "balloon-tail-speaker-mismatch"
     | "balloon-reading-order-reversal"
+    | "rtl-speaker-order-inversion"
     | "panel-overcrowded"
     | "sfx-subject-nudged"
     | "sfx-overcrowding"
     | "mixed-system-writing-mode"
     | "protrusion-shallow-neighbor-overlap"
+    | "protrusion-neighbor-subject-overlap"
     | "monotonous-page-staging"
     | "closeup-fullbody-mismatch";
   severity: "error" | "warning";
@@ -745,6 +751,28 @@ export function validateSpecV04Preflight(
               overlapDepth: Number(depth.toFixed(4)),
             },
           });
+        }
+        // Check if protrusion overscan directly overlaps a neighbor panel's staged subject core
+        for (const neighborSubj of other.subjects) {
+          const [sx0, sy0, sx1, sy1] = neighborSubj.bbox;
+          const sArea = Math.max(1e-6, (sx1 - sx0) * (sy1 - sy0));
+          const iW = Math.max(0, Math.min(gx1, sx1) - Math.max(gx0, sx0));
+          const iH = Math.max(0, Math.min(gy1, sy1) - Math.max(gy0, sy0));
+          const overlapRatio = (iW * iH) / sArea;
+          if (overlapRatio > 0.1) {
+            diagnostics.push({
+              code: "protrusion-neighbor-subject-overlap",
+              severity: "warning",
+              panelId: panel.id,
+              message: `Protrusion overscan of "${panel.id}" overlaps ${(overlapRatio * 100).toFixed(0)}% of neighbor "${other.id}" subject "${neighborSubj.castId}"`,
+              hint: "Reduce overscanMargin, reposition the breakout pawn horizontally away from the neighbor subject, or move the neighbor subject aside.",
+              details: {
+                neighborPanelId: other.id,
+                neighborCastId: neighborSubj.castId,
+                overlapRatio: Number(overlapRatio.toFixed(3)),
+              },
+            });
+          }
         }
       }
     }

@@ -125,8 +125,8 @@ export function resolveSfxAcousticProfile(sfx: {
         tremorEm: 0,
         arcEm: 0,
         letterSpacing: 0.96,
-        haloScale: 0.5,
-        cleanDenoise: 0.36,
+        haloScale: 0.65,
+        cleanDenoise: 0.34,
         cleanPromptStyle:
           "sleek futuristic sci-fi digital HUD sound effect typography, crisp sharp geometric strokes, high contrast",
       };
@@ -142,8 +142,8 @@ export function resolveSfxAcousticProfile(sfx: {
         tremorEm: 0,
         arcEm: 0,
         letterSpacing: 1.08,
-        haloScale: 0.45,
-        cleanDenoise: 0.38,
+        haloScale: 0.62,
+        cleanDenoise: 0.35,
         cleanPromptStyle:
           "delicate thin Japanese manga ink sound lettering, quiet understated fine calligraphic strokes",
       };
@@ -159,8 +159,8 @@ export function resolveSfxAcousticProfile(sfx: {
         tremorEm: 0,
         arcEm: 0.03,
         letterSpacing: 0.9,
-        haloScale: 0.55,
-        cleanDenoise: 0.58,
+        haloScale: 0.68,
+        cleanDenoise: 0.46,
         cleanPromptStyle:
           "razor-sharp angular Japanese manga slash and flash hand-drawn brush lettering, tapered speed-edge ink tips",
       };
@@ -176,8 +176,8 @@ export function resolveSfxAcousticProfile(sfx: {
         tremorEm: 0.055,
         arcEm: 0,
         letterSpacing: 0.9,
-        haloScale: 0.65,
-        cleanDenoise: 0.6,
+        haloScale: 0.74,
+        cleanDenoise: 0.48,
         cleanPromptStyle:
           "heavy menacing Japanese manga brush calligraphy with rough dry-brush rumble texture and jagged ink weight",
       };
@@ -193,8 +193,8 @@ export function resolveSfxAcousticProfile(sfx: {
         tremorEm: 0.025,
         arcEm: 0.05,
         letterSpacing: 0.87,
-        haloScale: 0.72,
-        cleanDenoise: 0.65,
+        haloScale: 0.8,
+        cleanDenoise: 0.5,
         cleanPromptStyle:
           "explosive bold Japanese manga hand-lettered sumi brush calligraphy, dramatic variable stroke weight and dynamic impact energy",
       };
@@ -239,30 +239,62 @@ function fitStylizedSfxFontSize(
   return Math.max(0.01, Math.min(maxSize, availW / rawW, availH / rawH));
 }
 
+const SFX_SMALL_KANA = new Set(
+  Array.from("ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ"),
+);
+
 function renderDynamicSfxGlyph(
   glyph: PositionedGlyph,
   index: number,
   total: number,
+  mainIndex: number,
+  mainTotal: number,
   fontSize: number,
   profile: ResolvedSfxAcousticProfile,
   color: string,
   outlineColor?: string,
   outlineWidth?: number,
 ): string {
-  const t = total <= 1 ? 0.5 : index / (total - 1);
-  // 語頭→語尾へのサイズ勾配（中央基準で -0.5..+0.5 の範囲でスケール）
-  const scaleFactor = Math.max(0.72, 1 + profile.crescendo * (t - 0.5) * 1.4);
+  const isSmallKana = SFX_SMALL_KANA.has(glyph.char);
+  const isEllipsis = glyph.char === "…" || glyph.char === "‥";
+  const tAll = total <= 1 ? 0.5 : index / (total - 1);
+  const tMain = mainTotal <= 1 ? 0.5 : Math.min(1, mainIndex / (mainTotal - 1));
+  // 語頭→語尾へのサイズ勾配（小書き拗促音は正のクレッシェンドで肥大させず、確実に小さく保つ）
+  let scaleFactor: number;
+  if (isSmallKana) {
+    const baseScale =
+      profile.crescendo < 0
+        ? Math.max(0.72, 1 + profile.crescendo * (tMain - 0.5) * 1.4)
+        : 1.0;
+    scaleFactor = baseScale * 0.68;
+  } else {
+    scaleFactor = Math.max(0.72, 1 + profile.crescendo * (tMain - 0.5) * 1.4);
+    if (isEllipsis) {
+      scaleFactor *= 1.22;
+    }
+  }
   const tremorOffset =
     profile.tremorEm > 0
       ? (index % 2 === 0 ? -1 : 1) * profile.tremorEm * fontSize
       : 0;
   const arcOffset =
-    profile.arcEm > 0 ? -Math.sin(t * Math.PI) * profile.arcEm * fontSize : 0;
+    profile.arcEm > 0
+      ? -Math.sin(tAll * Math.PI) * profile.arcEm * fontSize
+      : 0;
 
-  const gx = glyph.x + (profile.orientation === "vertical" ? tremorOffset : 0);
-  const gy =
+  let gx = glyph.x + (profile.orientation === "vertical" ? tremorOffset : 0);
+  let gy =
     glyph.y +
     (profile.orientation === "horizontal" ? tremorOffset + arcOffset : 0);
+  if (isSmallKana) {
+    if (profile.orientation === "horizontal") {
+      gx -= 0.11 * fontSize;
+      gy += 0.07 * fontSize;
+    } else {
+      gx += 0.1 * fontSize;
+      gy -= 0.1 * fontSize;
+    }
+  }
 
   const sx = glyph.emScale * (glyph.scaleX ?? 1) * scaleFactor;
   const sy = -glyph.emScale * scaleFactor * profile.scaleY;
@@ -321,19 +353,28 @@ export function renderStylizedSfxSvgFragment(input: {
     },
   });
 
+  const mainTotal = layout.glyphs.filter(
+    (glyph) => !SFX_SMALL_KANA.has(glyph.char),
+  ).length;
+  let mainCursor = 0;
   const glyphsSvg = layout.glyphs
-    .map((glyph, idx) =>
-      renderDynamicSfxGlyph(
+    .map((glyph, idx) => {
+      const isSmall = SFX_SMALL_KANA.has(glyph.char);
+      const currentMainIdx = isSmall ? Math.max(0, mainCursor - 1) : mainCursor;
+      if (!isSmall) mainCursor += 1;
+      return renderDynamicSfxGlyph(
         glyph,
         idx,
         layout.glyphs.length,
+        currentMainIdx,
+        mainTotal,
         fontSize,
         input.profile,
         input.color,
         input.outlineColor,
         input.outlineWidth,
-      ),
-    )
+      );
+    })
     .join("");
 
   const rotDeg = (input.rotationRad * 180) / Math.PI;

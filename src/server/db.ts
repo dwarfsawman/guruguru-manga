@@ -281,7 +281,7 @@ export class MangaStore {
       );
 
       CREATE TABLE IF NOT EXISTS story_sections (
-        id TEXT PRIMARY KEY,
+        id TEXT NOT NULL,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         order_index INTEGER NOT NULL DEFAULT 0,
         title TEXT NOT NULL,
@@ -294,20 +294,22 @@ export class MangaStore {
         cast_conditions_json TEXT NOT NULL DEFAULT '{}',
         style_slot_id TEXT,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, id)
       );
       CREATE INDEX IF NOT EXISTS idx_story_sections_project
         ON story_sections(project_id, order_index);
 
       CREATE TABLE IF NOT EXISTS pages (
-        id TEXT PRIMARY KEY,
+        id TEXT NOT NULL,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         page_number INTEGER NOT NULL,
-        story_section_id TEXT REFERENCES story_sections(id) ON DELETE SET NULL,
+        story_section_id TEXT,
         version INTEGER NOT NULL DEFAULT 1,
         spec_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, id)
       );
       CREATE INDEX IF NOT EXISTS idx_pages_project
         ON pages(project_id, page_number);
@@ -316,7 +318,7 @@ export class MangaStore {
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         kind TEXT NOT NULL CHECK (kind IN ('panel', 'reference')),
-        page_id TEXT REFERENCES pages(id) ON DELETE CASCADE,
+        page_id TEXT,
         panel_id TEXT,
         role TEXT,
         cast_id TEXT,
@@ -326,10 +328,11 @@ export class MangaStore {
         reroll_count INTEGER NOT NULL DEFAULT 0,
         inpaint_count INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (project_id, page_id) REFERENCES pages(project_id, id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_slots_project ON slots(project_id, kind);
-      CREATE INDEX IF NOT EXISTS idx_slots_page ON slots(page_id);
+      CREATE INDEX IF NOT EXISTS idx_slots_page ON slots(project_id, page_id);
 
       CREATE TABLE IF NOT EXISTS revisions (
         id TEXT PRIMARY KEY,
@@ -395,6 +398,134 @@ export class MangaStore {
       this.db.run(
         "ALTER TABLE story_sections ADD COLUMN cast_conditions_json TEXT NOT NULL DEFAULT '{}';",
       );
+    }
+
+    // 既存 DB 互換マイグレーション（story_sections / pages の主キーを (project_id, id) 複合主キーへ昇格）
+    const sectionPkCount = this.db
+      .query<{ pk: number }, []>("PRAGMA table_info(story_sections)")
+      .all()
+      .filter((col) => col.pk > 0).length;
+    const pagesPkCount = this.db
+      .query<{ pk: number }, []>("PRAGMA table_info(pages)")
+      .all()
+      .filter((col) => col.pk > 0).length;
+    const slotsPageFkCols = this.db
+      .query<{ table: string }, []>("PRAGMA foreign_key_list(slots)")
+      .all()
+      .filter((fk) => fk.table === "pages").length;
+
+    if (sectionPkCount < 2 || pagesPkCount < 2 || slotsPageFkCols < 2) {
+      this.db.run("PRAGMA foreign_keys = OFF;");
+      try {
+        this.db.run("BEGIN IMMEDIATE;");
+        this.db.run(`
+          CREATE TABLE story_sections_migrated (
+            id TEXT NOT NULL,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            order_index INTEGER NOT NULL DEFAULT 0,
+            title TEXT NOT NULL,
+            location_tag TEXT NOT NULL DEFAULT '',
+            time_of_day_tag TEXT NOT NULL DEFAULT '',
+            cast_variants_json TEXT NOT NULL DEFAULT '{}',
+            background_anchors_json TEXT NOT NULL DEFAULT '{}',
+            prop_slot_ids_json TEXT NOT NULL DEFAULT '[]',
+            prop_specs_json TEXT NOT NULL DEFAULT '{}',
+            cast_conditions_json TEXT NOT NULL DEFAULT '{}',
+            style_slot_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, id)
+          );
+          INSERT INTO story_sections_migrated (
+            id, project_id, order_index, title, location_tag, time_of_day_tag,
+            cast_variants_json, background_anchors_json, prop_slot_ids_json,
+            prop_specs_json, cast_conditions_json, style_slot_id,
+            created_at, updated_at
+          )
+          SELECT
+            id, project_id, order_index, title, location_tag, time_of_day_tag,
+            cast_variants_json, background_anchors_json, prop_slot_ids_json,
+            prop_specs_json, cast_conditions_json, style_slot_id,
+            created_at, updated_at
+          FROM story_sections;
+          DROP TABLE story_sections;
+          ALTER TABLE story_sections_migrated RENAME TO story_sections;
+          CREATE INDEX IF NOT EXISTS idx_story_sections_project
+            ON story_sections(project_id, order_index);
+
+          CREATE TABLE pages_migrated (
+            id TEXT NOT NULL,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            page_number INTEGER NOT NULL,
+            story_section_id TEXT,
+            version INTEGER NOT NULL DEFAULT 1,
+            spec_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, id)
+          );
+          INSERT INTO pages_migrated (
+            id, project_id, page_number, story_section_id, version, spec_json,
+            created_at, updated_at
+          )
+          SELECT
+            id, project_id, page_number, story_section_id, version, spec_json,
+            created_at, updated_at
+          FROM pages;
+          DROP TABLE pages;
+          ALTER TABLE pages_migrated RENAME TO pages;
+          CREATE INDEX IF NOT EXISTS idx_pages_project
+            ON pages(project_id, page_number);
+
+          CREATE TABLE slots_migrated (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK (kind IN ('panel', 'reference')),
+            page_id TEXT,
+            panel_id TEXT,
+            role TEXT,
+            cast_id TEXT,
+            variant_id TEXT,
+            tag TEXT,
+            status TEXT NOT NULL DEFAULT 'draft',
+            reroll_count INTEGER NOT NULL DEFAULT 0,
+            inpaint_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (project_id, page_id) REFERENCES pages(project_id, id) ON DELETE CASCADE
+          );
+          INSERT INTO slots_migrated (
+            id, project_id, kind, page_id, panel_id, role, cast_id, variant_id,
+            tag, status, reroll_count, inpaint_count, created_at, updated_at
+          )
+          SELECT
+            id, project_id, kind, page_id, panel_id, role, cast_id, variant_id,
+            tag, status, reroll_count, inpaint_count, created_at, updated_at
+          FROM slots;
+          DROP TABLE slots;
+          ALTER TABLE slots_migrated RENAME TO slots;
+          CREATE INDEX IF NOT EXISTS idx_slots_project ON slots(project_id, kind);
+          CREATE INDEX IF NOT EXISTS idx_slots_page ON slots(project_id, page_id);
+        `);
+        this.db.run("COMMIT;");
+      } catch (err) {
+        try {
+          this.db.run("ROLLBACK;");
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      } finally {
+        this.db.run("PRAGMA foreign_keys = ON;");
+      }
+      const fkViolations = this.db
+        .query<Record<string, unknown>, []>("PRAGMA foreign_key_check;")
+        .all();
+      if (fkViolations.length > 0) {
+        throw new Error(
+          `SQLite foreign_key_check failed after composite PK migration: ${JSON.stringify(fkViolations.slice(0, 5))}`,
+        );
+      }
     }
   }
 
@@ -467,12 +598,15 @@ export class MangaStore {
     return rows.map(rowToStorySection);
   }
 
-  getStorySection(sectionId: string): StorySectionRecord | null {
+  getStorySection(
+    projectId: string,
+    sectionId: string,
+  ): StorySectionRecord | null {
     const row = this.db
-      .query<StorySectionRow, [string]>(
-        "SELECT * FROM story_sections WHERE id = ?",
+      .query<StorySectionRow, [string, string]>(
+        "SELECT * FROM story_sections WHERE project_id = ? AND id = ?",
       )
-      .get(sectionId);
+      .get(projectId, sectionId);
     return row ? rowToStorySection(row) : null;
   }
 
@@ -639,7 +773,7 @@ export class MangaStore {
            prop_specs_json, cast_conditions_json, style_slot_id,
            created_at, updated_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
+         ON CONFLICT(project_id, id) DO UPDATE SET
            order_index = excluded.order_index,
            title = excluded.title,
            location_tag = excluded.location_tag,
@@ -687,6 +821,16 @@ export class MangaStore {
         record.createdAt,
         record.updatedAt,
       );
+  }
+
+  updatePageSpecJson(
+    projectId: string,
+    pageId: string,
+    spec: SpecPageV04,
+  ): void {
+    this.db
+      .query("UPDATE pages SET spec_json = ? WHERE project_id = ? AND id = ?")
+      .run(serializeSpecV04(spec), projectId, pageId);
   }
 
   shiftPageNumbersFrom(

@@ -303,7 +303,11 @@ export async function auditPageLettering(
       const skippedReason =
         geom.balloonCount === 0 ? "no-balloons" : "passed-geometric-green-gate";
       const geomClean =
-        geom.reversals.length === 0 && !geom.overcrowded && !geom.hasSfxOverlap;
+        geom.reversals.length === 0 &&
+        !geom.overcrowded &&
+        !geom.hasSfxOverlap &&
+        !geom.hasBalloonOverlap &&
+        !geom.hasTailSpeakerMismatch;
       panelEntries.push({
         panelId: panel.id,
         panelOrder: panel.order,
@@ -456,7 +460,7 @@ export async function auditPageLettering(
         : undefined;
 
     const panelVisualIssues: LetteringVisualIssue[] = [];
-    if (hidesFace >= 0.65) {
+    if (hidesFace >= 0.58) {
       panelVisualIssues.push({
         code: "visual-face-occlusion",
         severity: "warning",
@@ -466,7 +470,7 @@ export async function auditPageLettering(
         hint: "Add or refine avoidZones around the actual face/head position, shrink fontSize, or move the balloon with preferredCenter.",
       });
     }
-    if (artOverOccluded >= 0.78 || balanceScore <= 0.42) {
+    if (artOverOccluded >= 0.6 || balanceScore <= 0.45) {
       panelVisualIssues.push({
         code: "visual-art-over-occluded",
         severity: "warning",
@@ -478,7 +482,7 @@ export async function auditPageLettering(
         hint: "Shrink fontSize (0.0165 -> 0.0145 -> 0.0125), shorten or split dialogue across panels, or select a larger panel preset.",
       });
     }
-    if (readingUpward !== undefined && readingUpward >= 0.65) {
+    if (readingUpward !== undefined && readingUpward >= 0.52) {
       panelVisualIssues.push({
         code: "visual-reading-order-reversal",
         severity: "warning",
@@ -488,7 +492,7 @@ export async function auditPageLettering(
         hint: "Re-run auto-balloons with smaller fontSize or explicit top-right to bottom-left preferredCenter hints.",
       });
     }
-    if (wrongSpeaker !== undefined && wrongSpeaker >= 0.7) {
+    if (wrongSpeaker !== undefined && wrongSpeaker >= 0.5) {
       panelVisualIssues.push({
         code: "visual-speaker-misattribution",
         severity: "warning",
@@ -501,7 +505,11 @@ export async function auditPageLettering(
 
     allVisualIssues.push(...panelVisualIssues);
     const geomClean =
-      geom.reversals.length === 0 && !geom.overcrowded && !geom.hasSfxOverlap;
+      geom.reversals.length === 0 &&
+      !geom.overcrowded &&
+      !geom.hasSfxOverlap &&
+      !geom.hasBalloonOverlap &&
+      !geom.hasTailSpeakerMismatch;
     const passed = geomClean && panelVisualIssues.length === 0;
 
     panelEntries.push({

@@ -65,7 +65,9 @@ export interface PanelLetteringGeometryReport {
   overcrowded: boolean;
   hasHeadOverlap: boolean;
   hasSfxOverlap: boolean;
-  /** 2 人以上のキャラが登場するコマに、しっぽ無しの通常会話吹き出しが存在するか（話者誤認リスク）。 */
+  hasBalloonOverlap: boolean;
+  hasTailSpeakerMismatch: boolean;
+  /** 2 人以上のキャラが登場するコマに会話吹き出しが存在するか（話者誤認リスク）。 */
   hasMultiCastSpeakerRisk: boolean;
   /** `mode === "gated"` 時に Phase 7 の JEV 2 枚比較へ送るべきか。 */
   needsVisualAudit: boolean;
@@ -199,18 +201,131 @@ export function evaluatePanelLetteringGeometry(
     }
   }
 
-  // 読み順逆流検出（正当な Z 字 2 段読み・縦 2 列改列は許容）
+  // 吹き出し同士の重なり検出
+  let hasBalloonOverlap = false;
+  for (let i = 0; i < sorted.length; i += 1) {
+    const ba = balloonBoxes[i]!;
+    const areaA = Math.max(1e-9, (ba[2] - ba[0]) * (ba[3] - ba[1]));
+    for (let j = i + 1; j < sorted.length; j += 1) {
+      const bb = balloonBoxes[j]!;
+      const areaB = Math.max(1e-9, (bb[2] - bb[0]) * (bb[3] - bb[1]));
+      const ov = rectOverlapArea(ba, bb);
+      if (ov > 0 && (ov / Math.min(areaA, areaB) > 0.04 || ov > 0.00018)) {
+        hasBalloonOverlap = true;
+      }
+    }
+  }
+
+  // しっぽと意図話者の整合チェック（画面外話者へのしっぽ・非話者胴体貫通・逆向きしっぽを検出）
+  let hasTailSpeakerMismatch = false;
+  for (const b of sorted) {
+    if (
+      !b.tail ||
+      b.shape === "caption" ||
+      b.shape === "roundRect" ||
+      b.shape === "cloud"
+    ) {
+      continue;
+    }
+    const speakerPawn = b.speakerCastId
+      ? (panel.subjects.find((s) => s.castId === b.speakerCastId) ?? null)
+      : null;
+    if (b.speakerCastId && !speakerPawn) {
+      hasTailSpeakerMismatch = true;
+      continue;
+    }
+    if (!speakerPawn) continue;
+    const sx = (speakerPawn.bbox[0] + speakerPawn.bbox[2]) * 0.5;
+    const sy =
+      speakerPawn.bbox[1] + (speakerPawn.bbox[3] - speakerPawn.bbox[1]) * 0.25;
+    const vx = sx - b.center[0];
+    const vy = sy - b.center[1];
+    const vLen = Math.hypot(vx, vy);
+    const tx = b.tail.tip[0];
+    const ty = b.tail.tip[1];
+    const tLen = Math.hypot(tx, ty);
+    if (vLen > 0.03 && tLen > 1e-4) {
+      const dot = (vx * tx + vy * ty) / (vLen * tLen);
+      if (dot < 0.35) {
+        hasTailSpeakerMismatch = true;
+        continue;
+      }
+      const tipX = b.center[0] + tx;
+      const tipY = b.center[1] + ty;
+      const tipDistToSpeaker = Math.hypot(sx - tipX, sy - tipY);
+      const otherPawns = panel.subjects.filter(
+        (s) => s.id !== speakerPawn.id && s.castId !== speakerPawn.castId,
+      );
+      for (const other of otherPawns) {
+        const ow = Math.max(1e-4, other.bbox[2] - other.bbox[0]);
+        const oh = Math.max(1e-4, other.bbox[3] - other.bbox[1]);
+        const ox0 = other.bbox[0] + ow * 0.08;
+        const ox1 = other.bbox[2] - ow * 0.08;
+        const oy0 = other.bbox[1];
+        const oy1 = other.bbox[1] + oh * 0.85;
+        if (tipX >= ox0 && tipX <= ox1 && tipY >= oy0 && tipY <= oy1) {
+          hasTailSpeakerMismatch = true;
+          break;
+        }
+        const otherHeadX = (other.bbox[0] + other.bbox[2]) * 0.5;
+        const otherHeadY = other.bbox[1] + oh * 0.25;
+        const tipDistToOther = Math.hypot(otherHeadX - tipX, otherHeadY - tipY);
+        if (tipDistToOther < tipDistToSpeaker * 0.72 && dot < 0.75) {
+          hasTailSpeakerMismatch = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // 読み順逆流検出（正当な Z 字 2 段読み・異話者ステップ改行・縦 2 列改列のみ許容）
   const reversals: ReadingOrderReversalIssue[] = [];
   for (let i = 0; i < sorted.length - 1; i += 1) {
     const a = sorted[i]!;
     const b = sorted[i + 1]!;
     const dxRatio = (b.center[0] - a.center[0]) / pw;
     const dyRatio = (b.center[1] - a.center[1]) / ph;
+    const prevDxRatio =
+      i > 0 ? (sorted[i]!.center[0] - sorted[i - 1]!.center[0]) / pw : 0;
     const prevDyRatio =
       i > 0 ? (sorted[i]!.center[1] - sorted[i - 1]!.center[1]) / ph : 0;
+    const precededByVerticalColumn = i > 0 && prevDyRatio > 0.18;
 
-    // 明確に下段へ降りる Z 字改行（例: 上段右→上段左→下段右）
-    const isZRowWrap = dyRatio > 0.28;
+    // 正当な 2 段 Z 字改行（上段右→上段左→下段右など、先行 2 件が同一行を進行方向に進んだ後の下段移動）
+    const isTrueZRowWrap =
+      i > 0 &&
+      (readingDirection === "rtl" ? prevDxRatio < -0.05 : prevDxRatio > 0.05) &&
+      Math.abs(prevDyRatio) <= 0.18 &&
+      dyRatio > 0.25;
+
+    // 異話者ステップ改行（出口側話者が上段 45% 以内で話し、入口側話者が明確に下段へ降りる掛け合い）
+    const pawnA = a.speakerCastId
+      ? panel.subjects.find((s) => s.castId === a.speakerCastId)
+      : undefined;
+    const pawnB = b.speakerCastId
+      ? panel.subjects.find((s) => s.castId === b.speakerCastId)
+      : undefined;
+    const isSteppedCrossSpeakerWrap =
+      !precededByVerticalColumn &&
+      Boolean(
+        a.speakerCastId &&
+        b.speakerCastId &&
+        a.speakerCastId !== b.speakerCastId &&
+        pawnA &&
+        pawnB,
+      ) &&
+      (readingDirection === "rtl"
+        ? (pawnB!.bbox[0] + pawnB!.bbox[2]) * 0.5 -
+            (pawnA!.bbox[0] + pawnA!.bbox[2]) * 0.5 >=
+          pw * 0.12
+        : (pawnA!.bbox[0] + pawnA!.bbox[2]) * 0.5 -
+            (pawnB!.bbox[0] + pawnB!.bbox[2]) * 0.5 >=
+          pw * 0.12) &&
+      (a.center[1] - pb[1]) / ph <= 0.45 &&
+      dyRatio > 0.28;
+
+    const isZRowWrap = isTrueZRowWrap || isSteppedCrossSpeakerWrap;
+
     // 縦 2 列の改列（直前で同列を下方向へ進み、今回大きく次列へ移る）
     const movedToNextColumn =
       readingDirection === "rtl" ? dxRatio < -0.18 : dxRatio > 0.18;
@@ -267,7 +382,7 @@ export function evaluatePanelLetteringGeometry(
       visualCoverageRatio >= cfg.redVisualCoverage);
 
   let coverageZone: LetteringCoverageZone = "green";
-  if (overcrowded) {
+  if (overcrowded || (sorted.length > 0 && subjectOcclusionRatio >= 0.48)) {
     coverageZone = "red";
   } else if (
     sorted.length > 0 &&
@@ -282,7 +397,6 @@ export function evaluatePanelLetteringGeometry(
     sorted.some(
       (b) =>
         Boolean(b.speakerCastId) &&
-        !b.tail &&
         b.shape !== "caption" &&
         b.shape !== "roundRect",
     );
@@ -294,7 +408,9 @@ export function evaluatePanelLetteringGeometry(
   if (reversals.length > 0) visualAuditReasons.push("reading-order-reversal");
   if (hasHeadOverlap) visualAuditReasons.push("head-overlap");
   if (hasSfxOverlap) visualAuditReasons.push("sfx-overlap");
-  if (hasMultiCastSpeakerRisk) visualAuditReasons.push("multi-cast-tailless");
+  if (hasBalloonOverlap) visualAuditReasons.push("balloon-overlap");
+  if (hasTailSpeakerMismatch) visualAuditReasons.push("tail-speaker-mismatch");
+  if (hasMultiCastSpeakerRisk) visualAuditReasons.push("multi-cast-speaker");
 
   const needsVisualAudit = sorted.length > 0 && visualAuditReasons.length > 0;
 
@@ -311,6 +427,8 @@ export function evaluatePanelLetteringGeometry(
     overcrowded,
     hasHeadOverlap,
     hasSfxOverlap,
+    hasBalloonOverlap,
+    hasTailSpeakerMismatch,
     hasMultiCastSpeakerRisk,
     needsVisualAudit,
     visualAuditReasons,
@@ -373,6 +491,26 @@ export function evaluatePageLetteringGeometry(
           balloonCount: report.balloonCount,
           totalChars: report.totalChars,
         },
+      });
+    }
+
+    if (report.hasBalloonOverlap) {
+      diagnostics.push({
+        code: "balloon-overlap",
+        severity: "warning",
+        panelId: panel.id,
+        message: `Panel "${panel.id}" contains overlapping speech balloons`,
+        hint: "Shrink fontSize or adjust preferredCenter hints so sibling balloons maintain clean separation.",
+      });
+    }
+
+    if (report.hasTailSpeakerMismatch) {
+      diagnostics.push({
+        code: "balloon-tail-speaker-mismatch",
+        severity: "warning",
+        panelId: panel.id,
+        message: `Panel "${panel.id}" has a speech balloon tail pointing away from its intended speaker or toward a non-speaker`,
+        hint: "Verify speakerCastId matches a staged subject in this panel (omit tail for off-screen speakers) and reposition balloons closer to their true speaker.",
       });
     }
   }

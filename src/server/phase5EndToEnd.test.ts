@@ -361,6 +361,25 @@ describe("Phase 5 Pluggable DecisionProvider, SAM3 Auto-Repair, 2-Stage SFX, and
       hands_ok: { type: "noul", yesProbability: 0.2, confidence: 0.9 },
     });
     const secondPanelId = page.spec.panels[1]!.id;
+    running.engine.execute({
+      actor: "agent",
+      command: {
+        type: "upsert-stage-pawn",
+        projectId: "proj_loop",
+        pageId: "p1",
+        expectedVersion: 2,
+        panelId: secondPanelId,
+        pawn: {
+          id: "pawn_b",
+          castId: "alice",
+          variantId: "base",
+          bbox: [0.2, 0.55, 0.7, 0.92],
+          facing: "N",
+          allowBreakout: false,
+          zOrder: 0,
+        },
+      },
+    });
     const escalated = await runPanelGenerationAndRepairLoop(
       {
         store: running.store,

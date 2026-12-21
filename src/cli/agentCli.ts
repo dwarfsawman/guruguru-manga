@@ -13,9 +13,11 @@ import { dirname, resolve } from "node:path";
 import type { MangaCommand, PageRecord } from "../shared/commands";
 import {
   BODY_FACING_8,
+  CAST_ARCHETYPES,
   PRINCIPAL_REQUIRED_REFERENCE_ROLES,
   SUPPORTING_REQUIRED_REFERENCE_ROLES,
   type BodyFacing8,
+  type CastArchetype,
   type CastBalloonStylePreference,
   type CastTier,
   type CastVoiceProfile,
@@ -143,13 +145,13 @@ function parseNumberTuple<N extends number>(
 function parseKeyValuePairs(raw?: string): Record<string, string> {
   const out: Record<string, string> = {};
   if (!raw) return out;
-  for (const part of raw.split(",")) {
+  for (const part of raw.split(/[,;](?=\s*[a-zA-Z0-9_.:-]+\s*=)/)) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     const eq = trimmed.indexOf("=");
     if (eq <= 0) {
       throw new Error(
-        `Expected key=value pair, got "${trimmed}" (comma-separated list)`,
+        `Expected key=value pair, got "${trimmed}" (comma- or semicolon-separated list)`,
       );
     }
     out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
@@ -286,6 +288,8 @@ const WORKFLOW_SPEC = {
   enums: {
     readingDirection: ["rtl", "ltr"] as const,
     castTier: ["principal", "supporting", "mob"] as const,
+    castArchetype: [...CAST_ARCHETYPES],
+    telecomStyle: ["telecom", "machine", "normal"] as const,
     referenceRole: [
       "front_face",
       "full_body",
@@ -351,7 +355,13 @@ const WORKFLOW_SPEC = {
       tip: "If outcome.unplacedBalloonIds is non-empty, shrink fontSize step-by-step down to 0.012 (for dense 3-balloon panels, also equalize sibling balloons in that panel to 0.016), split long dialogue into two balloons, move nearby SFX out of corners, or pick a taller preset via match-layouts.",
     },
     rubyNotation:
-      "Use ｜親文字《ルビ》 (explicit pipe supports any ruby) or 漢字《かな》 (implicit Han ruby matches kana only, so codenames like 企業連合《AEGIS》 and 機動兵器《WHITE RABBIT》 stay literal).",
+      "Use ｜親文字《ルビ》 (explicit pipe supports any ruby including Katakana/ASCII) or 漢字《ひらがな》 (implicit pipe-less Han ruby matches Hiragana only, so codenames like 機械知性群《ナイトメア》, 企業連合《AEGIS》, and 機動兵器《WHITE RABBIT》 stay literal in both balloons and dialogue.txt).",
+    fieldLimits: {
+      pawnConditionNoteMaxChars: 200,
+      panelSceneNoteMaxChars: 400,
+      sectionPropSlotIdsMax: 12,
+      compiledPropsPerPanelMax: 2,
+    },
     sfxCoordinateRule:
       "Always run upsert-sfx before auto-balloons so the balloon solver treats SFX boxes as hard avoid zones. --panel-center uses panel-relative [0..1], while --size <w,h> uses page-width normalized units (e.g. 0.24,0.10). SFX placed on a face/head or full-body torso centerline are auto-nudged with warning sfx-subject-nudged.",
     sfxSubtractionAndStylingRule:
@@ -361,11 +371,11 @@ const WORKFLOW_SPEC = {
     protrusionBreakoutRule:
       'Pass protrusionEdges (e.g. ["top", "right"]) in match-layouts demands so slots with interior clearance win. Either keep overscan inside the gutter (~0.015..0.025) or commit to a bold intentional overlap (>= 0.06, avoiding shallow <0.045 slivers into neighbor panels). Rust export automatically clips accidental shallow micro-slivers into neighboring panels while preserving gutter and deep breakouts.',
     castVoiceProfileRule:
-      "Set --balloon-style, --telecom-style, and --writing-mode on upsert-cast so every character/AI/radio voice keeps consistent balloon styling episode-wide without repeating overrides on every line.",
+      "Set --archetype (human|mecha|creature|object), --balloon-style, --telecom-style (telecom|machine|normal), and --writing-mode on upsert-cast so every character/mecha/AI/radio voice uses scoped audits and consistent balloon styling episode-wide without repeating overrides on every line.",
     propAndConditionContinuityRule:
       "Use upsert-section --cast-conditions and --prop-scales (or --prop-specs) for injury/clothing damage continuity and fixed prop physical scales (single unique instance enforcement). Scope props per panel via update-panel --active-props <id1,id2|none|inherit> and upsert-pawn --held-prop / --condition.",
     backgroundAnchorKeyRule:
-      'Bind StorySection --bg-anchors with key "establishing=<bgSlotId>" (the default fallback viewTag key). Use --view-tag on update-panel for camera angle/background anchor lookup ("establishing", "reverse", etc.), and put beat action details in pawn --pose notes.',
+      'Bind StorySection --bg-anchors with key "establishing=<bgSlotId>" (the default fallback viewTag key). Use --view-tag on update-panel for camera angle/background anchor lookup ("establishing", "reverse", etc.), --scene-note for establishing/environment focus cues (max 400 chars), and pawn --pose notes for character actions.',
     speakerBindingRule:
       "For registered cast speakers set both speakerCastId and localized speakerLabel; for unregistered/off-screen voices (radio, PA, narrator), omit speakerCastId (or set null) and set speakerLabel so reading-order dialogue exports retain the speaker prefix.",
     variantAppearanceSyntax:
@@ -551,14 +561,14 @@ function formatWorkflowText(): string {
     "",
     "Allowed Enums & Sizing Guidelines (machine-readable in `bun run cli workflow --json`):",
     `  - readingDirection: ${WORKFLOW_SPEC.enums.readingDirection.join(" | ")}`,
-    `  - castTier: ${WORKFLOW_SPEC.enums.castTier.join(" | ")}`,
+    `  - castTier: ${WORKFLOW_SPEC.enums.castTier.join(" | ")} | castArchetype: ${WORKFLOW_SPEC.enums.castArchetype.join(" | ")}`,
     `  - referenceRole: ${WORKFLOW_SPEC.enums.referenceRole.join(" | ")}`,
     `  - visualScale (match-layouts): ${WORKFLOW_SPEC.enums.visualScale.join(" | ")} (optional requiredRole: "figure")`,
     `  - shotScale: ${WORKFLOW_SPEC.enums.shotScale.join(" | ")} | backgroundMode: ${WORKFLOW_SPEC.enums.backgroundMode.join(" | ")}`,
     `  - bodyFacing8: ${WORKFLOW_SPEC.enums.bodyFacing8.join(" | ")} | cameraElevation: ${WORKFLOW_SPEC.enums.cameraElevation.join(" | ")}`,
     `  - protrusionEdges: ${WORKFLOW_SPEC.enums.protrusionEdges.join(" | ")}`,
     `  - semanticKind: ${WORKFLOW_SPEC.enums.semanticKind.join(" | ")} | writingMode: ${WORKFLOW_SPEC.enums.writingMode.join(" | ")}`,
-    `  - balloonStyle: ${WORKFLOW_SPEC.enums.balloonStyle.join(" | ")}`,
+    `  - balloonStyle: ${WORKFLOW_SPEC.enums.balloonStyle.join(" | ")} | telecomStyle: ${WORKFLOW_SPEC.enums.telecomStyle.join(" | ")}`,
     `  - balloonShape: ${WORKFLOW_SPEC.enums.balloonShape.join(" | ")}`,
     `  - sfxStage: ${WORKFLOW_SPEC.enums.sfxStage.join(" | ")} | sfxStyle: ${WORKFLOW_SPEC.enums.sfxStyle.join(" | ")} | sfxOrientation: ${WORKFLOW_SPEC.enums.sfxOrientation.join(" | ")} | sfxHaloStyle: ${WORKFLOW_SPEC.enums.sfxHaloStyle.join(" | ")}`,
     `  - toneMode: ${WORKFLOW_SPEC.enums.toneMode.join(" | ")} | decisionModel: ${WORKFLOW_SPEC.enums.decisionModel.join(" | ")}`,
@@ -854,9 +864,9 @@ const SUBCOMMAND_HELP: Record<string, string> = {
     '  guruguru-manga-cli create-project --id <projectId> --title "<title>" [--script <fountainPath>] [--dir rtl|ltr] [--aspect 182x257] [--compact]',
   ].join("\n"),
   "upsert-cast": [
-    "upsert-cast — Create or update a cast definition and consistent voiceProfile in a project.",
+    "upsert-cast — Create or update a cast definition, archetype, and consistent voiceProfile in a project.",
     "Usage:",
-    '  guruguru-manga-cli upsert-cast --project <id> --id <castId> --name <name> --tier <principal|supporting|mob> --prompt "<base traits; variant1: outfit1>" [--balloon-style normal|machine|telecom|thought|shout|vo|caption|monitor] [--telecom-style telecom|machine|normal] [--writing-mode vertical-rl|horizontal-tb] [--compact]',
+    '  guruguru-manga-cli upsert-cast --project <id> --id <castId> --name <name> --tier <principal|supporting|mob> [--archetype human|mecha|creature|object] --prompt "<base traits; variant1: outfit1>" [--balloon-style normal|machine|telecom|thought|shout|vo|caption|monitor] [--telecom-style telecom|machine|normal] [--writing-mode vertical-rl|horizontal-tb] [--compact]',
   ].join("\n"),
   "prepare-references": [
     "prepare-references — Create and approve ReferenceSlots via Command API to satisfy ADR-006 Cast Tier Gate or background/prop/style anchors.",
@@ -879,9 +889,9 @@ const SUBCOMMAND_HELP: Record<string, string> = {
     "  guruguru-manga-cli create-page --project <id> [--id <pageId>] [--number <n>] [--section <storySectionId>] [--preset <presetId> | --template <json5Path>]",
   ].join("\n"),
   "update-panel": [
-    "update-panel — Atomically update panel staging attributes (shotScale, backgroundMode, viewTag, crop, activePropIds) with CAS optimistic lock.",
+    "update-panel — Atomically update panel staging attributes (shotScale, backgroundMode, viewTag, sceneNote, crop, activePropIds) with CAS optimistic lock.",
     "Usage:",
-    "  guruguru-manga-cli update-panel --project <id> --page <pageId> --expected-version <v> --panel <panelId> [--shot-scale closeup|medium|wide|establishing|none] [--bg-mode scene|effect|blank] [--view-tag <tag|none>] [--crop <x,y,w,h|none>] [--active-props <id1,id2|none|inherit>]",
+    "  guruguru-manga-cli update-panel --project <id> --page <pageId> --expected-version <v> --panel <panelId> [--shot-scale closeup|medium|wide|establishing|none] [--bg-mode scene|effect|blank] [--view-tag <tag|none>] [--scene-note <text|none>] [--crop <x,y,w,h|none>] [--active-props <id1,id2|none|inherit>]",
   ].join("\n"),
   "split-panel": [
     "split-panel — Cut a panel along an arbitrary straight or diagonal line with constant gutter width.",
@@ -995,6 +1005,51 @@ const SUBCOMMAND_HELP: Record<string, string> = {
     "Usage:",
     "  guruguru-manga-cli export-pdf --project <id> --out <pdfPath> [--width <px>] [--tone color|grayscale|halftone] [--provider fake|comfy]",
   ].join("\n"),
+  "export-dialogue": [
+    "export-dialogue — Export episode dialogue in strict reading order as plain text (.txt) or structured JSON (.json).",
+    "Usage:",
+    "  guruguru-manga-cli export-dialogue --project <id> --format txt|json --out <path>",
+  ].join("\n"),
+  "export-zip": [
+    "export-zip — Export a portable .guruguru-manga.zip project archive containing SPEC v0.4 JSON, script, revisions, and assets.",
+    "Usage:",
+    "  guruguru-manga-cli export-zip --project <id> --out <zipPath>",
+  ].join("\n"),
+  "import-zip": [
+    "import-zip — Safely import a .guruguru-manga.zip project archive with path-traversal and size validation.",
+    "Usage:",
+    "  guruguru-manga-cli import-zip --in <zipPath> [--project <overrideProjectId>]",
+  ].join("\n"),
+  projects: [
+    "projects — List all manga projects registered in the running server.",
+    "Usage:",
+    "  guruguru-manga-cli projects [--server <url>]",
+  ].join("\n"),
+  "get-project": [
+    "get-project — Fetch a complete project snapshot (casts, StorySections, pages, slots, revisions).",
+    "Usage:",
+    "  guruguru-manga-cli get-project --project <id> [--compact]",
+  ].join("\n"),
+  "commands-log": [
+    "commands-log — Inspect the chronological Command API audit trail and diffs for a project.",
+    "Usage:",
+    "  guruguru-manga-cli commands-log --project <id> [--limit <n>] [--compact]",
+  ].join("\n"),
+  "update-script": [
+    "update-script — Replace a project's .fountain script via Command API and record a unified diff.",
+    "Usage:",
+    "  guruguru-manga-cli update-script --project <id> --script <fountainPath> [--compact]",
+  ].join("\n"),
+  "add-pin": [
+    "add-pin — Add a critique feedback pin to a panel for localized SAM3/inpaint repair.",
+    "Usage:",
+    '  guruguru-manga-cli add-pin --project <id> --page <pageId> --expected-version <v> --panel <panelId> --id <pinId> --pos <x,y> --instruction "<text>" [--pawn <pawnId>] [--noun <targetNoun>]',
+  ].join("\n"),
+  exec: [
+    "exec — Execute any raw Command API JSON payload directly as actor=agent (see `bun run cli schema`).",
+    "Usage:",
+    "  guruguru-manga-cli exec (--json <commandJson> | --file <commandJsonPath>)",
+  ].join("\n"),
 };
 
 function usageText(): string {
@@ -1024,13 +1079,13 @@ function usageText(): string {
     "Project, Cast & Consistency Memory:",
     "  create-project     --title <title> [--id <id>] [--script <fountainPath>] [--dir rtl|ltr]",
     "  update-script      --project <id> --script <fountainPath>",
-    "  upsert-cast        --project <id> --id <castId> --name <name> --tier <principal|supporting|mob> --prompt <text> [--balloon-style <s>] [--telecom-style <s>] [--writing-mode <m>]",
+    "  upsert-cast        --project <id> --id <castId> --name <name> --tier <principal|supporting|mob> [--archetype human|mecha|creature|object] --prompt <text> [--balloon-style <s>] [--telecom-style <s>] [--writing-mode <m>]",
     "  prepare-references --project <id> [--cast <castId>] [--variant <v>] [--role <role>] [--roles <r1,r2>] [--tag <tag>] [--prompt <text>] [--image <pngPath>] [--provider fake|comfy]",
     "  upsert-section     --project <id> (--file <jsonPath> | --id <secId> --title <title> [--location <loc>] [--time <time>] [--order <n>] [--cast-variants <k=v,...>] [--cast-conditions <k=v,...>] [--bg-anchors <k=slotId,...>] [--props <s1,s2>] [--prop-scales <k=v,...>] [--prop-specs <json>] [--style-slot <slotId>])",
     "",
     "Pages, Panels, 2D Stage Pawns, Balloons & SFX:",
     "  create-page        --project <id> [--id <pageId>] [--number <n>] [--section <storySectionId>] [--preset <presetId> | --template <json5Path>]",
-    "  update-panel       --project <id> --page <pageId> --expected-version <v> --panel <panelId> [--shot-scale closeup|medium|wide|establishing|none] [--bg-mode scene|effect|blank] [--view-tag <tag|none>] [--crop <x,y,w,h|none>] [--active-props <id1,id2|none|inherit>]",
+    "  update-panel       --project <id> --page <pageId> --expected-version <v> --panel <panelId> [--shot-scale closeup|medium|wide|establishing|none] [--bg-mode scene|effect|blank] [--view-tag <tag|none>] [--scene-note <text|none>] [--crop <x,y,w,h|none>] [--active-props <id1,id2|none|inherit>]",
     "  set-protrusion     --project <id> --page <pageId> --expected-version <v> --panel <panelId> (--edges <top,right,bottom,left> [--margin <m>] [--halo <h>] | --clear)",
     "  split-panel        --project <id> --page <pageId> --expected-version <v> --panel <panelId> (--line <x1,y1,x2,y2> | --angle <deg> [--ratio 0.5] [--axis horizontal|vertical]) [--gutter <g>] [--new-panel-id <id>]",
     "  slide-boundary     --project <id> --page <pageId> --expected-version <v> --boundary <boundaryId> --delta <num>",
@@ -1353,6 +1408,16 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
           );
         }
         const appearancePrompt = optionalStringFlag(flags, "prompt") ?? "";
+        const archetypeRaw = optionalStringFlag(flags, "archetype");
+        let archetype: CastArchetype | undefined;
+        if (archetypeRaw) {
+          if (!(CAST_ARCHETYPES as readonly string[]).includes(archetypeRaw)) {
+            throw new Error(
+              `--archetype must be ${CAST_ARCHETYPES.join("|")}, got "${archetypeRaw}"`,
+            );
+          }
+          archetype = archetypeRaw as CastArchetype;
+        }
         const balloonStyleRaw = optionalStringFlag(flags, "balloon-style");
         const telecomStyleRaw = optionalStringFlag(flags, "telecom-style");
         const writingModeRaw = optionalStringFlag(flags, "writing-mode");
@@ -1403,6 +1468,7 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
             id,
             name,
             tier: tierRaw,
+            ...(archetype ? { archetype } : {}),
             appearancePrompt,
             ...(voiceProfile ? { voiceProfile } : {}),
           },
@@ -1589,6 +1655,7 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
         const shotScaleRaw = optionalStringFlag(flags, "shot-scale");
         const bgModeRaw = optionalStringFlag(flags, "bg-mode");
         const viewTagRaw = optionalStringFlag(flags, "view-tag");
+        const sceneNoteRaw = optionalStringFlag(flags, "scene-note");
         const cropRaw = optionalStringFlag(flags, "crop");
         const activePropsRaw = optionalStringFlag(flags, "active-props");
 
@@ -1630,6 +1697,9 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
         }
         if (viewTagRaw) {
           cmd.viewTag = viewTagRaw === "none" ? null : viewTagRaw;
+        }
+        if (sceneNoteRaw) {
+          cmd.sceneNote = sceneNoteRaw === "none" ? null : sceneNoteRaw;
         }
         if (cropRaw) {
           if (cropRaw === "none") {

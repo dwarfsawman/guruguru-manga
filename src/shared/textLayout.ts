@@ -9,8 +9,8 @@
  * `renderTextSvg`(`textSvg.ts`)が object の position/rotation 分だけ平行移動+回転して初めてページ座標になる。
  *
  * ルビ記法（ADR-008）:
- * - 明示区切り: `｜親文字《ルビ》` / `|親文字《ルビ》`
- * - 暗黙漢字区切り: `漢字《かんじ》`（直前の連続した漢字列に付与。直前に漢字や｜が無い単独の `《...》` は通常括弧として維持）
+ * - 明示区切り: `｜親文字《ルビ》` / `|親文字《ルビ》`（カタカナ・英字ルビ含む任意表記）
+ * - 暗黙漢字区切り: `漢字《ひらがな》`（直前の連続した漢字列＋ひらがなルビのみ。カタカナ・英字の併記 `機械知性群《ナイトメア》` / `企業連合《AEGIS》` や単独の `《...》` は通常括弧として維持）
  */
 import type {
   TextAlign,
@@ -124,6 +124,12 @@ const ROTATE_90_CHARS = new Set([
   "(",
   ")",
   "-",
+  ":",
+  "：",
+  "—",
+  "―",
+  "─",
+  "ｰ",
 ]);
 
 /** 縦書きフォールバック: 右上寄せオフセットする句読点。 */
@@ -191,6 +197,8 @@ const LEADING_PROHIBITED = new Set([
   "?",
   "！",
   "？",
+  "%",
+  "％",
 ]);
 
 /** 行末禁則(行末に来てはいけない文字。次行へ送る)。 */
@@ -212,11 +220,11 @@ const PUNCT_OFFSET_EM = 0.6;
 const SMALL_KANA_OFFSET_EM = 0.1;
 const RUBY_SCALE = 0.5;
 
-// 明示区切り `｜親文字《ルビ》` は任意文字列を許容。暗黙漢字区切り `漢字《かな》` は
-// かな表記（ひらがな・カタカナ・長音・中黒等）のみに限定し、`企業連合《AEGIS》` や
-// `機動兵器《WHITE RABBIT》` のようなコードネーム併記を誤ってルビ化しない。
+// 明示区切り `｜親文字《ルビ》` は任意文字列（カタカナ・英字含む）を許容。
+// 暗黙漢字区切り `漢字《ひらがな》` はひらがな表記のみに限定し、`機械知性群《ナイトメア》` や
+// `企業連合《AEGIS》` のようなコードネーム・異称併記を誤ってルビ化（および dialogue.txt から消失）しない。
 const RUBY_TOKEN_RE =
-  /(?:[｜|]([^｜|《》\n]+)《([^》\n]+)》)|([\p{Script=Han}々〆ヶ]+)《([\p{Script=Hiragana}\p{Script=Katakana}ー・ゝゞヽヾ\s]+)》/gu;
+  /(?:[｜|]([^｜|《》\n]+)《([^》\n]+)》)|([\p{Script=Han}々〆ヶ]+)《([\p{Script=Hiragana}ーゝゞ\s]+)》/gu;
 
 /**
  * テキスト中の日本語ルビ記法をパースして親文字とルビのセグメント列を返す。
@@ -387,6 +395,9 @@ const BOUND_MORPHEME_TOKENS = new Set([
   "くれ",
   "くださ",
   "なさい",
+  "し",
+  "れば",
+  "さい",
 ]);
 
 const PHRASE_PUNCTUATION = new Set([
@@ -542,6 +553,30 @@ function buildBreakPenalties(
 
     if (splitsRuby || splitsAsciiWord) {
       penalties[k] = 6000;
+      continue;
+    }
+
+    // HUD/英数複合トークン（SEC-09, 23:59, v1.2, 98.4% 等）の途中分断を強く抑止する（`//` 区切りは除外し ALICE//REBOOT は維持）
+    const isAlnum = (ch: string): boolean => /^[0-9A-Za-z]$/.test(ch);
+    const isHudGlue = (ch: string): boolean =>
+      ch === "-" || ch === "." || ch === ":" || ch === "：";
+    const prev2Char = plainChars[charOffset - 2] ?? "";
+    const next2Char = plainChars[charOffset + 1] ?? "";
+    if (
+      (isHudGlue(afterChar) && isAlnum(beforeChar) && isAlnum(next2Char)) ||
+      (isHudGlue(beforeChar) && isAlnum(prev2Char) && isAlnum(afterChar)) ||
+      ((afterChar === "%" || afterChar === "％") && isAlnum(beforeChar))
+    ) {
+      penalties[k] = 4500;
+      continue;
+    }
+
+    // 連続カタカナ語（中黒「・」除く）の途中分断を抑止し、助詞・空白・中黒での折り返しを優先する
+    if (
+      /^[\p{Script=Katakana}ーヽヾ]$/u.test(beforeChar) &&
+      /^[\p{Script=Katakana}ーヽヾ]$/u.test(afterChar)
+    ) {
+      penalties[k] = 2200;
       continue;
     }
 

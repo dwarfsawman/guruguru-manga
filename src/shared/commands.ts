@@ -6,17 +6,19 @@
  * `Bun.diff` 構造差分ログ記録を強制する。
  */
 import { z } from "zod";
-import type {
-  CastDefinition,
-  CastTier,
-  PanelSlot,
-  ReferenceRole,
-  ReferenceSlot,
-  Revision,
-  RevisionKind,
-  Slot,
-  SlotStatus,
-  StorySectionMemory,
+import {
+  CAST_ARCHETYPES,
+  type CastArchetype,
+  type CastDefinition,
+  type CastTier,
+  type PanelSlot,
+  type ReferenceRole,
+  type ReferenceSlot,
+  type Revision,
+  type RevisionKind,
+  type Slot,
+  type SlotStatus,
+  type StorySectionMemory,
 } from "./domain";
 import {
   FeedbackPinV04Schema,
@@ -47,6 +49,8 @@ const CastTierSchema: z.ZodType<CastTier> = z.enum([
   "mob",
 ]);
 
+const CastArchetypeSchema: z.ZodType<CastArchetype> = z.enum(CAST_ARCHETYPES);
+
 const CastVoiceProfileSchema = z.object({
   balloonStyle: z
     .enum([
@@ -68,6 +72,7 @@ export const CastDefinitionSchema: z.ZodType<CastDefinition> = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   tier: CastTierSchema,
+  archetype: CastArchetypeSchema.optional(),
   appearancePrompt: z.string(),
   voiceProfile: CastVoiceProfileSchema.optional(),
 });
@@ -140,7 +145,7 @@ export const UpsertStorySectionCommandSchema = z.object({
     timeOfDayTag: z.string().default(""),
     castVariants: z.record(z.string(), z.string()).default({}),
     backgroundAnchors: z.record(z.string(), z.string()).default({}),
-    propSlotIds: z.array(z.string().min(1)).max(2).default([]),
+    propSlotIds: z.array(z.string().min(1)).max(12).default([]),
     propSpecs: z.record(z.string(), PropSpecSchema).default({}),
     castConditions: z.record(z.string(), z.string()).default({}),
     styleSlotId: z.string().min(1).nullable().default(null),
@@ -302,6 +307,7 @@ export const UpdatePanelAttributesCommandSchema = z.object({
     .nullable()
     .optional(),
   viewTag: z.string().min(1).nullable().optional(),
+  sceneNote: z.string().min(1).max(400).nullable().optional(),
   crop: PanelCropV04Schema.nullable().optional(),
   activePropIds: z.array(z.string().min(1)).max(4).nullable().optional(),
 });

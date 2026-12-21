@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import type { PageRecord, ProjectRecord } from "../shared/commands";
 import {
   compileStorySectionReferences,
+  resolveEffectiveCastArchetype,
   validateCastTierGate,
   type ActiveReferenceAsset,
   type CastDefinition,
@@ -170,7 +171,9 @@ export function compilePanelGenerationPlan(
   }
 
   const sectionId = page.storySectionId ?? page.spec.storySectionId ?? null;
-  const storedSection = sectionId ? store.getStorySection(sectionId) : null;
+  const storedSection = sectionId
+    ? store.getStorySection(projectId, sectionId)
+    : null;
   const section: StorySectionMemory = storedSection ?? {
     id: "default_section",
     projectId,
@@ -239,11 +242,15 @@ export function compilePanelGenerationPlan(
   const promptParts: string[] = [
     "Japanese seinen sci-fi manga panel illustration, crisp ink lineart, dramatic framing",
   ];
-  if (section.locationTag) promptParts.push(`location: ${section.locationTag}`);
-  if (section.timeOfDayTag)
+  if (panel.backgroundMode === "scene" && section.locationTag) {
+    promptParts.push(`location: ${section.locationTag}`);
+  }
+  if (section.timeOfDayTag) {
     promptParts.push(`lighting/time: ${section.timeOfDayTag}`);
+  }
   if (panel.shotScale) promptParts.push(`shot: ${panel.shotScale}`);
   if (panel.viewTag) promptParts.push(`scene action: ${panel.viewTag}`);
+  if (panel.sceneNote) promptParts.push(`scene focus: ${panel.sceneNote}`);
   if (panel.backgroundMode === "effect") {
     promptParts.push(
       "dramatic speedline and emotion effect background, no room",
@@ -278,14 +285,16 @@ export function compilePanelGenerationPlan(
     promptParts.push(
       `subject ${desc}, facing ${pawn.facing}${pose}${condClause}${heldClause}${elev}`,
     );
-    if (resolvedAppearance) {
+    if (resolvedAppearance && cast?.tier === "mob") {
+      const archetype = resolveEffectiveCastArchetype(cast);
       mustNotChange.push({
-        label: `${cast!.name} signature appearance (${resolvedAppearance})`,
-        repairTargetNoun: /\b(mecha|robot|mech|drone|tower)\b/i.test(
-          resolvedAppearance,
-        )
-          ? "robot"
-          : "person",
+        label: `${cast.name} signature appearance (${resolvedAppearance})`,
+        repairTargetNoun:
+          archetype === "mecha"
+            ? "robot"
+            : archetype === "human"
+              ? "person"
+              : "subject",
       });
     }
     if (condition) {
@@ -322,6 +331,7 @@ export function compilePanelGenerationPlan(
     const contextText = [
       section.locationTag,
       panel.viewTag ?? "",
+      panel.sceneNote ?? "",
       ...panel.subjects.map((s) => s.poseNote ?? ""),
     ].join(" ");
     const isAirborneOrSpace =

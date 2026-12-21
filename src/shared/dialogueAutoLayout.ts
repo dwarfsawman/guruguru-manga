@@ -58,6 +58,10 @@ export interface DialogueAutoLayoutItem {
   preferredCenter?: PageVec | null;
   /** 話者ポーンの頭部/中心位置(page 座標)。同コマ複数話者時に話者側へ寄せるソフトヒント。 */
   speakerAnchor?: PageVec | null;
+  /** 話者キャスト ID（同コマ複数話者のステップ配置・クロス話者判定に使用）。 */
+  speakerCastId?: string | null;
+  /** 同コマ内の他キャラクター（非話者）ポーンの頭部/中心座標。誤話者側への近接を抑止する。 */
+  otherSpeakerAnchors?: PageVec[];
   /** 自動漫画など密度が高いページ向けの文字倍率。通常UIは1。 */
   fontScale?: number;
   /**
@@ -445,6 +449,13 @@ interface WeightedAvoidBox {
 
 type AvoidPassMode = "strict" | "relaxed" | "emergency";
 
+interface PlacedPanelBalloon {
+  position: PageVec;
+  size: PageVec;
+  speakerCastId?: string | null;
+  speakerAnchor?: PageVec | null;
+}
+
 interface CandidateSearchArgs {
   bounds: [number, number, number, number]; // x0,y0,x1,y1(候補を探す領域)
   size: PageVec;
@@ -456,6 +467,10 @@ interface CandidateSearchArgs {
   anchorHint?: PageVec | null; // 同一話者近接ボーナスの基準点
   /** 話者ポーンの頭部/中心座標(同コマ内で話者側へ寄せるソフトヒント)。 */
   speakerAnchor?: PageVec | null;
+  /** 話者キャスト ID（クロス話者ステップ配置判定用）。 */
+  speakerCastId?: string | null;
+  /** 同コマ内の他キャラクター（非話者）ポーンの頭部/中心座標。 */
+  otherSpeakerAnchors?: PageVec[];
   /** 人間指定の中心ヒント。グリッドに加え位置そのものも候補化し、近傍へ強いボーナスを与える。 */
   preferredCenter?: PageVec | null;
   /** 顔・立ち絵・SFXなどの回避領域。strict は全回避、relaxed は hard 指定のみ禁止、emergency は全ソフト減点。 */
@@ -463,10 +478,12 @@ interface CandidateSearchArgs {
   avoidHard?: boolean;
   passMode?: AvoidPassMode;
   candidateGrid?: number;
-  /** 同一コマ内に先に配置された吹き出し位置列（読み順の単調性を保つ制約に使用）。 */
-  priorPanelPositions?: PageVec[];
+  /** 同一コマ内に先に配置された吹き出し列（読み順の単調性を保つ制約に使用）。 */
+  priorPanelItems?: PlacedPanelBalloon[];
   /** 同一コマ内に後続の吹き出しが残っているか（RTL で最初の吹き出しが左端を先に占有するのを防ぐ）。 */
   hasRemainingInPanel?: boolean;
+  /** 後続に逆側配置の別話者が控えている場合、上段 35% 以内に限り出口側配置を許容する。 */
+  allowSteppedCrossSpeakerExit?: boolean;
   random: () => number;
 }
 
@@ -494,28 +511,76 @@ function preferredCenterBonus(position: PageVec, preferred: PageVec): number {
 function evaluatePanelReadingOrder(
   position: PageVec,
   size: PageVec,
-  priors: readonly PageVec[],
+  priors: readonly PlacedPanelBalloon[],
   direction: "rtl" | "ltr",
-  panelHeight?: number,
+  panelBoundsBox: readonly [number, number, number, number],
+  currentSpeakerCastId?: string | null,
+  currentSpeakerAnchor?: PageVec | null,
 ): { hardViolation: boolean; verticalInversionPenalty: number } {
+  const panelWidth = Math.max(1e-4, panelBoundsBox[2] - panelBoundsBox[0]);
+  const panelHeight = Math.max(1e-4, panelBoundsBox[3] - panelBoundsBox[1]);
+  const panelTop = panelBoundsBox[1];
   const sameColSpan = Math.max(0.06, size.x * 0.55);
-  const zRowDropThreshold = Math.max(0.14, (panelHeight ?? 0.5) * 0.28);
+  const zRowDropThreshold = Math.max(0.12, panelHeight * 0.25);
+  const crossSpeakerDropThreshold = Math.max(0.12, panelHeight * 0.28);
+
+  const last = priors.length - 1;
+  const lastPrior = priors[last]!;
+  const prevStepDy =
+    priors.length >= 2
+      ? lastPrior.position.y - priors[last - 1]!.position.y
+      : 0;
+  const prevStepDx =
+    priors.length >= 2
+      ? lastPrior.position.x - priors[last - 1]!.position.x
+      : 0;
+  const maxPriorY = Math.max(...priors.map((p) => p.position.y));
+  const precededByVerticalColumn =
+    priors.length >= 2 && prevStepDy > panelHeight * 0.18;
+
+  // (a) 正当な 2 段 Z 字改行: 先行 2 件が同一行を進行方向に進み、今回が全先行より明確に下段へ降りる場合のみ許容
+  const isTrueZRowWrap =
+    priors.length >= 2 &&
+    (direction === "rtl" ? prevStepDx < -0.03 : prevStepDx > 0.03) &&
+    Math.abs(prevStepDy) <= panelHeight * 0.18 &&
+    position.y - maxPriorY >= zRowDropThreshold;
+
+  // (b) 異話者ステップ改行: 出口側話者（上段 45% 以内）→ 入口側話者（下段へ明確降下）の掛け合いのみ許容
+  const isSteppedCrossSpeakerWrap =
+    !precededByVerticalColumn &&
+    Boolean(
+      lastPrior.speakerCastId &&
+      currentSpeakerCastId &&
+      lastPrior.speakerCastId !== currentSpeakerCastId &&
+      lastPrior.speakerAnchor &&
+      currentSpeakerAnchor,
+    ) &&
+    (direction === "rtl"
+      ? currentSpeakerAnchor!.x - lastPrior.speakerAnchor!.x >=
+        panelWidth * 0.12
+      : lastPrior.speakerAnchor!.x - currentSpeakerAnchor!.x >=
+        panelWidth * 0.12) &&
+    lastPrior.position.y - panelTop <= panelHeight * 0.45 &&
+    position.y - lastPrior.position.y >= crossSpeakerDropThreshold;
+
+  const allowHorizontalRowReset = isTrueZRowWrap || isSteppedCrossSpeakerWrap;
+
   let verticalInversionPenalty = 0;
   for (let i = 0; i < priors.length; i += 1) {
-    const prev = priors[i]!;
+    const prev = priors[i]!.position;
     const dx = position.x - prev.x;
     const dy = position.y - prev.y;
-    // Z 字 2 段読み（上段右→上段左→下段右など、直前より明確に下段へ降りる改行）は水平戻りを許容
-    const isClearZRowDrop = i === priors.length - 1 && dy >= zRowDropThreshold;
+    const isRowDropBelowThisPrior =
+      allowHorizontalRowReset && dy >= zRowDropThreshold;
     if (direction === "rtl") {
-      // 後続吹き出しが先行より右に戻る（Z 字下段移動を除く）、または同列で上へ逆走するのは厳禁
-      if (dx > 0.015 && !isClearZRowDrop)
+      // 後続吹き出しが先行より右に戻る（正当な Z 字 2 段改行・異話者ステップ改行を除く）、または同列で上へ逆走するのは厳禁
+      if (dx > 0.015 && !isRowDropBelowThisPrior)
         return { hardViolation: true, verticalInversionPenalty: 0 };
       if (dx > -sameColSpan && dy < -0.015) {
         return { hardViolation: true, verticalInversionPenalty: 0 };
       }
     } else {
-      if (dx < -0.015 && !isClearZRowDrop)
+      if (dx < -0.015 && !isRowDropBelowThisPrior)
         return { hardViolation: true, verticalInversionPenalty: 0 };
       if (dx < sameColSpan && dy < -0.015) {
         return { hardViolation: true, verticalInversionPenalty: 0 };
@@ -547,11 +612,14 @@ function evaluateCandidate(
     avoidPanelBoxes,
     anchorHint,
     speakerAnchor,
+    speakerCastId,
+    otherSpeakerAnchors,
     preferredCenter,
     avoidZones,
     avoidHard,
-    priorPanelPositions,
+    priorPanelItems,
     hasRemainingInPanel,
+    allowSteppedCrossSpeakerExit,
   } = args;
   if (
     position.x - size.x / 2 < pageBounds[0] ||
@@ -572,26 +640,31 @@ function evaluateCandidate(
   if (obstacles.some((obstacle) => boxesOverlap(candidateBox, obstacle))) {
     return null;
   }
-  const panelSpanY = Math.max(1e-6, args.bounds[3] - args.bounds[1]);
   const orderEval =
-    priorPanelPositions && priorPanelPositions.length > 0
+    priorPanelItems && priorPanelItems.length > 0
       ? evaluatePanelReadingOrder(
           position,
           size,
-          priorPanelPositions,
+          priorPanelItems,
           direction,
-          panelSpanY,
+          args.bounds,
+          speakerCastId,
+          speakerAnchor,
         )
       : { hardViolation: false, verticalInversionPenalty: 0 };
   const orderViolated = orderEval.hardViolation;
   // Early balloons in a multi-balloon panel must not greedily occupy the exit side (left half in RTL / right half in LTR),
   // otherwise subsequent balloons have no room on the exit side and get pushed back to the entry side (inverting order).
+  // Exception: when Speaker 1 is staged on the exit side and Speaker 2 on the entry side, allow Speaker 1 in the top 35%.
   const panelSpanX = Math.max(1e-6, args.bounds[2] - args.bounds[0]);
+  const inExitHalf =
+    direction === "rtl"
+      ? position.x < args.bounds[0] + panelSpanX * 0.45
+      : position.x > args.bounds[2] - panelSpanX * 0.45;
   const exitSideBlocked =
     Boolean(hasRemainingInPanel) &&
-    (direction === "rtl"
-      ? position.x < args.bounds[0] + panelSpanX * 0.45
-      : position.x > args.bounds[2] - panelSpanX * 0.45);
+    inExitHalf &&
+    !(Boolean(allowSteppedCrossSpeakerExit) && ty <= 0.35);
   // 回避領域(顔・立ち絵・SFX): strict パスでは全回避領域を除外。relaxed パスでは
   // `zone.hard`（SFX・顔コア）のみハード除外しつつ読み順逆流禁止も維持する。emergency パスのみ全ソフト減点。
   const effectivePassMode: AvoidPassMode =
@@ -682,7 +755,16 @@ function evaluateCandidate(
       position.x - speakerAnchor.x,
       position.y - speakerAnchor.y,
     );
-    score += Math.max(0, 1.4 - dist * 2.4);
+    score += Math.max(0, 3.2 - dist * 4.0);
+    if (otherSpeakerAnchors && otherSpeakerAnchors.length > 0) {
+      const distToSpeakerX = Math.abs(position.x - speakerAnchor.x);
+      const minDistToOtherX = Math.min(
+        ...otherSpeakerAnchors.map((other) => Math.abs(position.x - other.x)),
+      );
+      if (minDistToOtherX + 0.025 < distToSpeakerX) {
+        score -= 9.5;
+      }
+    }
   }
   if (preferredCenter) {
     score += preferredCenterBonus(position, preferredCenter);
@@ -1047,10 +1129,10 @@ export function runDialogueAutoLayout(
     existingObjects.map((object) => object.id),
   );
   const lastPositionBySpeaker = new Map<string, PageVec>();
-  const placedPositionsByPanel = new Map<number, PageVec[]>();
+  const placedItemsByPanel = new Map<number, PlacedPanelBalloon[]>();
 
-  // Precompute total item count per resolved panel index so early balloons leave room on the exit side
-  const totalItemsByPanel = new Map<number, number>();
+  // Precompute planned item sequences per resolved panel index so early balloons leave room on the exit side
+  const plannedItemsByPanel = new Map<number, DialogueAutoLayoutItem[]>();
   for (const entry of distributed) {
     const prefIdx = entry.item.preferredPanelId
       ? orderedPanels.findIndex((p) => p.id === entry.item.preferredPanelId)
@@ -1065,10 +1147,9 @@ export function runDialogueAutoLayout(
       (entry.item.semanticKind !== "narration" ||
         Boolean(entry.item.preferredPanelId))
     ) {
-      totalItemsByPanel.set(
-        resolvedIdx,
-        (totalItemsByPanel.get(resolvedIdx) ?? 0) + 1,
-      );
+      const list = plannedItemsByPanel.get(resolvedIdx) ?? [];
+      list.push(entry.item);
+      plannedItemsByPanel.set(resolvedIdx, list);
     }
   }
   /**
@@ -1236,9 +1317,25 @@ export function runDialogueAutoLayout(
           if (!relaxed && !coverageAllows(index, variant)) {
             continue;
           }
-          const priorInPanel = placedPositionsByPanel.get(index) ?? [];
+          const priorInPanel = placedItemsByPanel.get(index) ?? [];
+          const plannedInPanel = plannedItemsByPanel.get(index) ?? [];
           const hasRemainingInPanel =
-            priorInPanel.length + 1 < (totalItemsByPanel.get(index) ?? 1);
+            priorInPanel.length + 1 < Math.max(1, plannedInPanel.length);
+          const allowSteppedCrossSpeakerExit =
+            hasRemainingInPanel &&
+            Boolean(item.speakerCastId && item.speakerAnchor) &&
+            plannedInPanel
+              .slice(priorInPanel.length + 1)
+              .some(
+                (nextItem) =>
+                  Boolean(nextItem.speakerCastId && nextItem.speakerAnchor) &&
+                  nextItem.speakerCastId !== item.speakerCastId &&
+                  (layout.readingDirection === "rtl"
+                    ? nextItem.speakerAnchor!.x - item.speakerAnchor!.x >=
+                      panelWidth * 0.12
+                    : item.speakerAnchor!.x - nextItem.speakerAnchor!.x >=
+                      panelWidth * 0.12),
+              );
           const found = searchBestCandidate({
             bounds: searchBounds,
             size: variant,
@@ -1248,13 +1345,16 @@ export function runDialogueAutoLayout(
             insidePanelCheck,
             anchorHint,
             speakerAnchor: item.speakerAnchor ?? null,
+            speakerCastId: item.speakerCastId ?? null,
+            otherSpeakerAnchors: item.otherSpeakerAnchors,
             preferredCenter: item.preferredCenter ?? null,
             avoidZones: avoidZoneBoxes,
             avoidHard: !relaxed,
             passMode,
             candidateGrid,
-            priorPanelPositions: priorInPanel,
+            priorPanelItems: priorInPanel,
             hasRemainingInPanel,
+            allowSteppedCrossSpeakerExit,
             random,
           });
           if (found) {
@@ -1350,11 +1450,16 @@ export function runDialogueAutoLayout(
         if (position) break;
       }
 
-      if (position && targetPanel) {
+      if (position && size && targetPanel) {
         lastAssignedPanelIndex = placedPanelIndex;
-        const list = placedPositionsByPanel.get(placedPanelIndex) ?? [];
-        list.push(position);
-        placedPositionsByPanel.set(placedPanelIndex, list);
+        const list = placedItemsByPanel.get(placedPanelIndex) ?? [];
+        list.push({
+          position,
+          size,
+          speakerCastId: item.speakerCastId ?? null,
+          speakerAnchor: item.speakerAnchor ?? null,
+        });
+        placedItemsByPanel.set(placedPanelIndex, list);
       }
 
       if (!position) {

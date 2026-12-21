@@ -5,6 +5,7 @@
 import type { Revision, RetryBudgetLimits, SlotStatus } from "../shared/domain";
 import {
   DEFAULT_RETRY_BUDGET,
+  resolveEffectiveCastArchetype,
   selectBestRevisionOnBudgetExhausted,
 } from "../shared/domain";
 import type { FeedbackPinV04 } from "../shared/specV04";
@@ -336,47 +337,83 @@ export async function auditPanelImage(
   const model = options.model ?? deps.primary.defaultModel;
   const thresholds = getThresholdProfile(deps.store, model);
 
+  const castById = new Map(plan.project.casts.map((c) => [c.id, c]));
+  const hasSubjects = plan.panel.subjects.length > 0;
+  const subjectArchetypes = plan.panel.subjects.map((pawn) =>
+    resolveEffectiveCastArchetype(castById.get(pawn.castId)),
+  );
+  const hasHumanSubject = subjectArchetypes.includes("human");
+  const hasMechaSubject = subjectArchetypes.includes("mecha");
+
   const questions: Record<string, DecisionQuestion> = {
-    composition_ok: {
-      type: "score",
-      instructions:
-        "Rate overall panel composition, framing, and alignment with the requested 2D stage pawns.",
-      rubricLevels: [
-        "Broken layout or missing primary subject",
-        "Partial match with notable framing issues",
-        "Good composition matching pawn placement",
-        "Strong manga framing fully faithful to stage pawns",
-      ],
-    },
-    face_visible: {
+    composition_ok: hasSubjects
+      ? {
+          type: "score",
+          instructions:
+            "Rate overall panel composition, framing, and alignment with the requested 2D stage pawns.",
+          rubricLevels: [
+            "Broken layout or missing primary subject",
+            "Partial match with notable framing issues",
+            "Good composition matching pawn placement",
+            "Strong manga framing fully faithful to stage pawns",
+          ],
+        }
+      : {
+          type: "score",
+          instructions:
+            "Rate overall scenery, environment, or insert panel composition, framing, and visual clarity.",
+          rubricLevels: [
+            "Broken or incoherent scenery/composition",
+            "Partial match with notable perspective or framing issues",
+            "Good scenery/insert composition matching the requested prompt",
+            "Strong atmospheric manga framing fully faithful to the scene prompt",
+          ],
+        },
+  };
+
+  if (hasSubjects && hasHumanSubject) {
+    questions.face_visible = {
       type: "noul",
       instructions:
         "Is at least one character's face clearly visible in the panel (not seen strictly from behind)?",
-    },
-    hair_and_face_match: {
+    };
+    questions.hair_and_face_match = {
       type: "noul",
       instructions:
         "Do the characters' hair silhouette and facial features match the reference cast definitions?",
       repairTargetNoun: "face",
-    },
-    outfit_match: {
+    };
+    questions.outfit_match = {
       type: "noul",
       instructions:
         "Do the characters' outfits match the active StorySection costume variants?",
       repairTargetNoun: "clothing",
-    },
-    no_fake_text: {
+    };
+    questions.hands_visible = {
       type: "noul",
       instructions:
-        "Is the artwork completely free of unwanted garbled or fake speech-bubble text?",
-      repairTargetNoun: "text",
-    },
-    hands_ok: {
+        "Are any character hands or fingers clearly visible in the panel (not cropped out, hidden behind objects, or tiny in a distant wide shot)?",
+    };
+    questions.hands_ok = {
       type: "noul",
       instructions:
         "Are all visible hands and fingers anatomically sound without extra or fused digits?",
       repairTargetNoun: "hand",
-    },
+    };
+  } else if (hasSubjects) {
+    questions.design_silhouette_match = {
+      type: "noul",
+      instructions:
+        "Does the non-human subject's silhouette, structural form, and visual design match the reference cast definitions?",
+      repairTargetNoun: hasMechaSubject ? "robot" : "subject",
+    };
+  }
+
+  questions.no_fake_text = {
+    type: "noul",
+    instructions:
+      "Is the artwork completely free of unwanted garbled or fake speech-bubble text?",
+    repairTargetNoun: "text",
   };
 
   if (plan.references.some((r) => r.category === "prop")) {
@@ -439,16 +476,36 @@ export async function auditPanelImage(
   const compositionPassed = compScore >= thresholds.minOverallAuditScore * 0.9;
 
   const faceVisAns = response.answers.face_visible;
-  const faceVisible =
-    faceVisAns?.type === "noul" ? faceVisAns.yesProbability >= 0.35 : true;
+  const faceVisible = hasHumanSubject
+    ? faceVisAns?.type === "noul"
+      ? faceVisAns.yesProbability >= 0.35
+      : true
+    : false;
+
+  const handsVisAns = response.answers.hands_visible;
+  const handsVisible = hasHumanSubject
+    ? handsVisAns?.type === "noul"
+      ? handsVisAns.yesProbability >= 0.45
+      : true
+    : false;
 
   const atomicScores: number[] = [];
   const failedRepairTargets: PanelAuditEvaluation["failedRepairTargets"] = [];
 
   for (const [qId, q] of Object.entries(questions)) {
-    if (qId === "composition_ok" || qId === "face_visible") continue;
+    if (
+      qId === "composition_ok" ||
+      qId === "face_visible" ||
+      qId === "hands_visible"
+    ) {
+      continue;
+    }
     if (qId === "hair_and_face_match" && !faceVisible) {
       // ADR-007: 後ろ姿ショット時は顔採点を除外
+      continue;
+    }
+    if (qId === "hands_ok" && !handsVisible) {
+      // 手が映っていないクロースアップ・バストアップ・遠景ショット時は手採点を除外
       continue;
     }
     const ans = response.answers[qId];
@@ -516,30 +573,44 @@ export async function detectPanelFaceAvoidZones(
   plan: CompiledPanelGenerationPlan,
   activeImagePath: string,
 ): Promise<PageAvoidZone[]> {
+  if (plan.projectedPawns.length === 0) {
+    return [];
+  }
+  const castById = new Map(plan.project.casts.map((c) => [c.id, c]));
   const zones: PageAvoidZone[] = [];
-  const targets =
-    plan.projectedPawns.length > 0
-      ? plan.projectedPawns.map((p) => ({
-          label: `face:${p.castId}`,
-          restrictPixelBBox: p.pixelBBox,
-        }))
-      : [{ label: `face:${plan.panel.id}`, restrictPixelBBox: undefined }];
 
-  for (const target of targets) {
+  for (const pawn of plan.projectedPawns) {
+    const cast = castById.get(pawn.castId);
+    if (resolveEffectiveCastArchetype(cast) === "object") {
+      continue;
+    }
     const sam3 = await imageProvider.detectSam3({
       slotId: plan.slotId,
       sourceImagePath: activeImagePath,
       targetNoun: "face",
-      ...(target.restrictPixelBBox
-        ? { restrictPixelBBox: target.restrictPixelBBox }
-        : {}),
+      restrictPixelBBox: pawn.pixelBBox,
     });
     if (sam3.detectedNormalizedBBox && sam3.maskAreaRatio > 0) {
+      const [fx0, fy0, fx1, fy1] = sam3.detectedNormalizedBBox;
+      const pawnNormH = Math.max(
+        0.02,
+        pawn.normalizedBBox[3] - pawn.normalizedBBox[1],
+      );
+      const detectedH = fy1 - fy0;
+      const clampedBBox: [number, number, number, number] =
+        detectedH > pawnNormH * 0.42 || sam3.maskAreaRatio > 0.38
+          ? [
+              fx0,
+              fy0,
+              fx1,
+              Math.max(fy0 + 0.02, Math.min(fy1, fy0 + pawnNormH * 0.35)),
+            ]
+          : [fx0, fy0, fx1, fy1];
       zones.push(
         canvasNormalizedBBoxToPageAvoidZone(
-          sam3.detectedNormalizedBBox,
+          clampedBBox,
           plan.generationBounds,
-          target.label,
+          `face:${pawn.castId}`,
         ),
       );
     }
