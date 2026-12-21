@@ -207,10 +207,15 @@ export interface JevDecisionProviderOptions {
 
 async function normalizeImageDimsForJev(
   bytes: Uint8Array,
+  mimeType: "image/png" | "image/jpeg" | "image/webp",
   minSidePx = 512,
   maxSidePx = 1280,
   maxAspect = 2.2,
-): Promise<{ bytes: Uint8Array; dims: string }> {
+): Promise<{
+  bytes: Uint8Array;
+  mimeType: "image/png" | "image/jpeg" | "image/webp";
+  dims: string;
+}> {
   try {
     const meta = await new Bun.Image(bytes).metadata();
     const w = meta.width ?? 0;
@@ -238,14 +243,18 @@ async function normalizeImageDimsForJev(
           .resize(tw, th, { fit: "fill" })
           .png()
           .bytes();
-        return { bytes: resized, dims: `${w}x${h}->${tw}x${th}` };
+        return {
+          bytes: resized,
+          mimeType: "image/png",
+          dims: `${w}x${h}->${tw}x${th}`,
+        };
       }
-      return { bytes, dims: `${w}x${h}` };
+      return { bytes, mimeType, dims: `${w}x${h}` };
     }
   } catch {
     // Keep raw bytes for synthetic mock buffers
   }
-  return { bytes, dims: "raw" };
+  return { bytes, mimeType, dims: "raw" };
 }
 
 export class JevDecisionProvider implements DecisionProvider {
@@ -301,12 +310,15 @@ export class JevDecisionProvider implements DecisionProvider {
           { type: "text", text: req.textContext },
         ];
         for (const img of images) {
-          const normalized = await normalizeImageDimsForJev(img.bytes);
+          const normalized = await normalizeImageDimsForJev(
+            img.bytes,
+            img.mimeType,
+          );
           sentImageDims.push(normalized.dims);
           blocks.push({
             type: "image_url",
             image_url: {
-              url: `data:${img.mimeType};base64,${toBase64(normalized.bytes)}`,
+              url: `data:${normalized.mimeType};base64,${toBase64(normalized.bytes)}`,
             },
           });
         }

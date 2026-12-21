@@ -448,7 +448,7 @@ bun run cli auto-balloons --project alice_e01 --page p19 --expected-version 9 --
 - **ルビ記法とコードネーム保護**: 明示パイプ `｜人工衛星《サテライト》` は任意ルビに対応。暗黙漢字ルビ `漢字《かんじ》` はかな表記のみに限定されるため、`企業連合《AEGIS》` や `機動兵器《WHITE RABBIT》`・`《生命維持限界》` は誤ルビ化されず通常括弧のまま保持される。また英単語（`ALICE//REBOOT`, `WHITE RABBIT`, `AEGIS`, `RED QUEEN`）は語中分割されず、`RED QUEEN` のような複数語英字フレーズでも縦中横混在を起こさない。
 - **話者ラベル（`speakerLabel`）**: 未登録キャストや画面外通信（`ゲン（通信）`, `男の声（記憶）`, `AEGIS兵（拡声）` 等）は `speakerCastId` を省略（または `null`）しつつ `speakerLabel` を必ず設定すると、`export-dialogue`（`.txt` / `.json`）に話者名が欠落なく出力される。
 - **任意位置ヒント**: 最終ページの `END OF EPISODE 1` を RTL 出口の左下に固定したい場合などは、item に `"preferredCenter": [0.22, 1.33]` を指定できる。
-- **未配置チェック**: レスポンスの `outcome.unplacedBalloonIds` を必ず確認する。空でなければ `fontSize` を `0.0185` → `0.016` → `0.014` へ段階縮小（3 吹き出し密集コマでは同一コマ内の兄弟吹き出しも `0.016` へ統一）して再実行し、**未配置 0 件**を保証する。また `generate-panel` で得た SAM3 顔回避ゾーンと各ポーン頭部領域は自動結合される。
+- **未配置・逆流・過密チェック**: `auto-balloons` 内部で未配置・兄弟フォント極小化・**読み順逆流（上下逆流・右戻り）**・**過密占有率（`rectCov >= 48%`）**・SFX/顔コア重複を自動検出し、`0.022 → 0.019 → 0.0165 → 0.0145 → 0.0125` の段階縮小および右上→左下ガイド優先位置リトライを自動実行します。それでも解消しない場合のみ `outcome.unplacedBalloonIds` または `outcome.diagnostics`（`balloon-reading-order-reversal`, `panel-overcrowded`, `balloon-face-overlap`, `balloon-sfx-overlap`）へ警告が返るため、セリフ短縮・別コマ分割・広いプリセット選定で対処してください。また `generate-panel` で得た SAM3 顔回避ゾーンと各ポーン頭部領域は自動結合されます。
 
 ---
 
@@ -457,6 +457,9 @@ bun run cli auto-balloons --project alice_e01 --page p19 --expected-version 9 --
 ### 7-1. 検品用プレビュー（デバッグ情報付き）と最終出力（クリーン合成）
 
 ```powershell
+# 写植・吹き出し配置ハイブリッド検品（0 円の幾何 3 ゾーンゲート → グレーゾーン/警告コマのみ JEV Before/After 2 枚比較）
+bun run cli audit-lettering --project alice_e01 --page p19 --mode gated --decision-model jev-1.16.0
+
 # 検品用プレビュー（青のコマ順バッジ #1..#N・橙の吹き出し順バッジ 1..M・ポーン枠・ぶち抜きガイド付き）
 bun run cli render-preview --project alice_e01 --page p19 --width 720 --out outputs/alice-e01/deliverables/p19_preview.png
 

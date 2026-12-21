@@ -184,4 +184,57 @@ describe("ADR-005 / ADR-007 provider contracts & fakeProvider", () => {
         res.answers.q_score.normalizedScore,
     ).toBeCloseTo(0.9, 5);
   });
+
+  test("JevDecisionProvider updates data URI MIME type to image/png when resizing a JPEG image", async () => {
+    let capturedImageUrl = "";
+    const mockFetch = (async (
+      _input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        state?: Array<{ type?: string; image_url?: { url?: string } }>;
+      };
+      capturedImageUrl =
+        body.state?.find((b) => b.type === "image_url")?.image_url?.url ?? "";
+      return Response.json({
+        model: "typesafe/jev-1.16-20261216",
+        answers: {
+          ok: { type: "noul", noul: 0.95 },
+        },
+      });
+    }) as typeof fetch;
+
+    // Create a small 120x120 JPEG (< minSidePx 512) so normalizeImageDimsForJev resizes it to PNG
+    const w = 120;
+    const h = 120;
+    const rowStride = w * 3;
+    const bmp = new Uint8Array(54 + rowStride * h);
+    const dv = new DataView(bmp.buffer);
+    bmp[0] = 0x42;
+    bmp[1] = 0x4d;
+    dv.setUint32(2, bmp.byteLength, true);
+    dv.setUint32(10, 54, true);
+    dv.setUint32(14, 40, true);
+    dv.setInt32(18, w, true);
+    dv.setInt32(22, -h, true);
+    dv.setUint16(26, 1, true);
+    dv.setUint16(28, 24, true);
+    dv.setUint32(34, rowStride * h, true);
+    const jpegBytes = await new Bun.Image(bmp).jpeg().bytes();
+
+    const jev = new JevDecisionProvider({
+      apiKey: "test-openrouter-key",
+      useOpenRouter: true,
+      fetchFn: mockFetch,
+    });
+    await jev.evaluate({
+      textContext: "Check resized JPEG MIME",
+      images: [
+        { label: "small_jpg", mimeType: "image/jpeg", bytes: jpegBytes },
+      ],
+      questions: { ok: { type: "noul", instructions: "OK?" } },
+    });
+
+    expect(capturedImageUrl.startsWith("data:image/png;base64,")).toBe(true);
+  });
 });

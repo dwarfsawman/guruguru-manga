@@ -400,7 +400,7 @@ const WORKFLOW_SPEC = {
     optimisticLocking:
       "Every page mutation requires --expected-version <v>. Check outcome.page.version after each command; on 409 version-conflict, read latestPage.version and retry.",
     nonBlockingQualityWarnings:
-      "Inspect outcome.diagnostics warnings: sfx-subject-nudged, sfx-overcrowding, balloon-face-overlap, balloon-sfx-overlap, mixed-system-writing-mode, protrusion-shallow-neighbor-overlap, monotonous-page-staging, closeup-fullbody-mismatch.",
+      "Inspect outcome.diagnostics warnings: sfx-subject-nudged, sfx-overcrowding, balloon-face-overlap, balloon-sfx-overlap, balloon-reading-order-reversal, panel-overcrowded, mixed-system-writing-mode, protrusion-shallow-neighbor-overlap, monotonous-page-staging, closeup-fullbody-mismatch.",
   },
   subagentDelegationPolicy: {
     forbidReadingSourceDirs: ["src/", "native/"] as const,
@@ -496,10 +496,13 @@ const WORKFLOW_SPEC = {
     },
     {
       step: 10,
-      name: "Visual QA & local repair (optional)",
+      name: "Visual QA, hybrid lettering audit & local repair (optional)",
       command:
+        "bun run cli audit-lettering --project my_ep01 --page p01 --mode gated --decision-model jev-1.16.0",
+      followUps: [
         "bun run cli render-preview --project my_ep01 --page p01 --width 720 --out outputs/p01_preview.png",
-      note: "Inspect preview PNG (shows panel #order badges, pawns, shaped balloons, fontkit text, and SFX). Use add-pin or rescue-inpaint if needed.",
+      ],
+      note: "audit-lettering runs a 0-cost geometric 3-zone gate (red/yellow/green) first, skipping clear green panels and running Before/After 2-image Decision API checks (face/head occlusion, art over-occlusion, reading-order safety net, multi-cast speaker attribution) only on flagged/yellow panels. Use render-preview, add-pin, or rescue-inpaint as needed.",
     },
     {
       step: 11,
@@ -967,6 +970,11 @@ const SUBCOMMAND_HELP: Record<string, string> = {
     "Usage:",
     "  guruguru-manga-cli render-sfx --project <id> --page <pageId> --sfx <sfxId> [--stage draft|clean] [--seed <n>] [--provider fake|comfy]",
   ].join("\n"),
+  "audit-lettering": [
+    "audit-lettering — Hybrid Phase 7 lettering QA: runs 0-cost 3-zone geometric checks (reading-order reversal, panel overcrowding, SFX/head overlap) and invokes Before/After 2-image Decision API (jev-1.16.0 / gemini-decision-2) only on gated yellow/red/flagged panels (or all panels with --mode all).",
+    "Usage:",
+    "  guruguru-manga-cli audit-lettering --project <id> --page <pageId> [--panel <panelId>] [--mode gated|all] [--decision-model jev-1.16.0|gemini-decision-2] [--compare] [--width <px>] [--provider fake|comfy] [--fake-decision]",
+  ].join("\n"),
   "render-preview": [
     "render-preview — Render a spatial QA preview PNG with blue panel reading-order badges (#1..#N), amber balloon badges (1..M), pawns, balloons, and SFX.",
     "Usage:",
@@ -1037,6 +1045,7 @@ function usageText(): string {
     "Generation, Audit & Deliverables:",
     "  generate-panel     --project <id> --page <pageId> --panel <panelId> [--decision-model gemini-decision-2|jev-1.16.0] [--compare] [--candidates <n>] [--provider fake|comfy]",
     "  rescue-inpaint     --project <id> --page <pageId> --panel <panelId> --mask <pngPath> --instruction <text> [--decision-model <model>] [--provider fake|comfy]",
+    "  audit-lettering    --project <id> --page <pageId> [--panel <panelId>] [--mode gated|all] [--decision-model jev-1.16.0|gemini-decision-2] [--compare] [--width <px>] [--provider fake|comfy]",
     "  render-preview     --project <id> --page <pageId> --out <pngPath> [--width <px>]",
     "  export-psd         --project <id> --page <pageId> --out <psdPath> [--dpi 350|600] [--width <px>] [--tone color|grayscale|halftone] [--provider fake|comfy]",
     "  export-png         --project <id> --page <pageId> --out <pngPath> [--width <px>] [--tone color|grayscale|halftone] [--provider fake|comfy]",
@@ -2180,6 +2189,37 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
               maskPngBase64: Buffer.from(maskBytes).toString("base64"),
               ...(decisionModel ? { decisionModel } : {}),
               ...(provider ? { imageProvider: provider } : {}),
+            }),
+          },
+        );
+        writeOut(JSON.stringify(await res.json(), null, 2));
+        return res.ok ? 0 : 1;
+      }
+
+      case "audit-lettering": {
+        const projectId = requireStringFlag(flags, "project");
+        const pageId = requireStringFlag(flags, "page");
+        const panelId = optionalStringFlag(flags, "panel");
+        const mode = optionalStringFlag(flags, "mode");
+        const decisionModel = optionalStringFlag(flags, "decision-model");
+        const compare = flags.get("compare") === true;
+        const width = optionalStringFlag(flags, "width");
+        const provider = optionalStringFlag(flags, "provider");
+        const useFakeDecision = flags.get("fake-decision") === true;
+
+        const res = await fetch(
+          `${serverUrl}/api/projects/${encodeURIComponent(projectId)}/pages/${encodeURIComponent(pageId)}/audit-lettering`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...(panelId ? { panelId } : {}),
+              ...(mode === "all" || mode === "gated" ? { mode } : {}),
+              ...(decisionModel ? { decisionModel } : {}),
+              compare,
+              ...(width ? { widthPx: Number(width) } : {}),
+              ...(provider ? { imageProvider: provider } : {}),
+              ...(useFakeDecision ? { useFakeDecision: true } : {}),
             }),
           },
         );

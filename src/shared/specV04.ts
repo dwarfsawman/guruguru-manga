@@ -631,6 +631,8 @@ export interface SpecPreflightDiagnostic {
     | "balloon-layout-warning"
     | "balloon-sfx-overlap"
     | "balloon-face-overlap"
+    | "balloon-reading-order-reversal"
+    | "panel-overcrowded"
     | "sfx-subject-nudged"
     | "sfx-overcrowding"
     | "mixed-system-writing-mode"

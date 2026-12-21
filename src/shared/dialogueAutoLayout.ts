@@ -496,21 +496,26 @@ function evaluatePanelReadingOrder(
   size: PageVec,
   priors: readonly PageVec[],
   direction: "rtl" | "ltr",
+  panelHeight?: number,
 ): { hardViolation: boolean; verticalInversionPenalty: number } {
   const sameColSpan = Math.max(0.06, size.x * 0.55);
+  const zRowDropThreshold = Math.max(0.14, (panelHeight ?? 0.5) * 0.28);
   let verticalInversionPenalty = 0;
-  for (const prev of priors) {
+  for (let i = 0; i < priors.length; i += 1) {
+    const prev = priors[i]!;
     const dx = position.x - prev.x;
     const dy = position.y - prev.y;
+    // Z 字 2 段読み（上段右→上段左→下段右など、直前より明確に下段へ降りる改行）は水平戻りを許容
+    const isClearZRowDrop = i === priors.length - 1 && dy >= zRowDropThreshold;
     if (direction === "rtl") {
-      // 後続吹き出しが先行より右に戻る、または同列で上へ逆走するのは厳禁
-      if (dx > 0.015)
+      // 後続吹き出しが先行より右に戻る（Z 字下段移動を除く）、または同列で上へ逆走するのは厳禁
+      if (dx > 0.015 && !isClearZRowDrop)
         return { hardViolation: true, verticalInversionPenalty: 0 };
       if (dx > -sameColSpan && dy < -0.015) {
         return { hardViolation: true, verticalInversionPenalty: 0 };
       }
     } else {
-      if (dx < -0.015)
+      if (dx < -0.015 && !isClearZRowDrop)
         return { hardViolation: true, verticalInversionPenalty: 0 };
       if (dx < sameColSpan && dy < -0.015) {
         return { hardViolation: true, verticalInversionPenalty: 0 };
@@ -567,6 +572,7 @@ function evaluateCandidate(
   if (obstacles.some((obstacle) => boxesOverlap(candidateBox, obstacle))) {
     return null;
   }
+  const panelSpanY = Math.max(1e-6, args.bounds[3] - args.bounds[1]);
   const orderEval =
     priorPanelPositions && priorPanelPositions.length > 0
       ? evaluatePanelReadingOrder(
@@ -574,6 +580,7 @@ function evaluateCandidate(
           size,
           priorPanelPositions,
           direction,
+          panelSpanY,
         )
       : { hardViolation: false, verticalInversionPenalty: 0 };
   const orderViolated = orderEval.hardViolation;
@@ -585,18 +592,24 @@ function evaluateCandidate(
     (direction === "rtl"
       ? position.x < args.bounds[0] + panelSpanX * 0.45
       : position.x > args.bounds[2] - panelSpanX * 0.45);
+  // 回避領域(顔・立ち絵・SFX): strict パスでは全回避領域を除外。relaxed パスでは
+  // `zone.hard`（SFX・顔コア）のみハード除外しつつ読み順逆流禁止も維持する。emergency パスのみ全ソフト減点。
+  const effectivePassMode: AvoidPassMode =
+    args.passMode ?? (avoidHard ? "strict" : "relaxed");
   if (
+    effectivePassMode === "strict" &&
     (orderViolated ||
       exitSideBlocked ||
-      orderEval.verticalInversionPenalty >= 18) &&
-    avoidHard
+      orderEval.verticalInversionPenalty >= 18)
   ) {
     return null;
   }
-  // 回避領域(顔・立ち絵・SFX): strict パスでは全回避領域を除外。relaxed パスでは
-  // `zone.hard`（SFX・顔コア）のみハード除外しつつ他は減点。emergency パスのみ全ソフト減点。
-  const effectivePassMode: AvoidPassMode =
-    args.passMode ?? (avoidHard ? "strict" : "relaxed");
+  if (
+    effectivePassMode === "relaxed" &&
+    (orderViolated || orderEval.verticalInversionPenalty >= 18)
+  ) {
+    return null;
+  }
   let avoidPenalty = 0;
   if (avoidZones && avoidZones.length > 0) {
     const candidateArea = Math.max(1e-9, size.x * size.y);
@@ -619,12 +632,12 @@ function evaluateCandidate(
     }
   }
 
-  // ソフト制約スコア: 読み順逆転禁止(-48)・上下読み順逆転(-18..-36)・顔/SFX回避(-16..-34)・
+  // ソフト制約スコア: 読み順逆転禁止(-64)・上下読み順逆転(-18..-36)・顔/SFX回避(-16..-48)・
   // 出口側占有抑止(-14)・コマ上部優先(-2*ty)・走査方向(-0.3*scanTx)・話者側近接ボーナス(+1.8)。
   let score = 0;
   score -= avoidPenalty;
   if (orderViolated) {
-    score -= 48;
+    score -= 64;
   }
   score -= orderEval.verticalInversionPenalty;
   if (exitSideBlocked) {

@@ -48,6 +48,7 @@ import {
   runHumanRescueMaskInpaint,
   runPanelGenerationAndRepairLoop,
 } from "./auditRepairLoop";
+import { auditPageLettering, type LetteringAuditMode } from "./letteringAudit";
 import {
   CommandEngine,
   CommandValidationError,
@@ -1367,6 +1368,59 @@ export function startMangaServer(
                 "Content-Disposition": `attachment; filename="${pageId}_${dpi}dpi.psd"`,
               },
             });
+          } catch (err) {
+            return errorResponse(err);
+          }
+        },
+      },
+
+      "/api/projects/:projectId/pages/:pageId/audit-lettering": {
+        POST: async (req) => {
+          try {
+            const { projectId, pageId } = req.params;
+            const body = (await req.json().catch(() => ({}))) as {
+              panelId?: string;
+              mode?: LetteringAuditMode;
+              widthPx?: number;
+              decisionModel?: DecisionModelId;
+              secondaryDecisionModel?: DecisionModelId;
+              compare?: boolean;
+              imageProvider?: string;
+              useFakeDecision?: boolean;
+            };
+            const mode: LetteringAuditMode =
+              body.mode === "all" ? "all" : "gated";
+            const primaryModel = body.decisionModel ?? defaultDecisionModel;
+            const secondaryModel =
+              body.secondaryDecisionModel ??
+              (primaryModel === "gemini-decision-2"
+                ? "jev-1.16.0"
+                : "gemini-decision-2");
+            const { primary, secondary } = pickDecisionProviders(
+              primaryModel,
+              secondaryModel,
+              body.useFakeDecision,
+            );
+            const report = await auditPageLettering(
+              {
+                store,
+                imageProvider: pickImageProvider(body.imageProvider),
+                primaryDecisionProvider: primary,
+                secondaryDecisionProvider: secondary,
+                compositorBinPath,
+              },
+              {
+                projectId,
+                pageId,
+                ...(body.panelId ? { panelId: body.panelId } : {}),
+                mode,
+                ...(body.widthPx ? { widthPx: body.widthPx } : {}),
+                decisionModel: primaryModel,
+                secondaryDecisionModel: secondaryModel,
+                compare: Boolean(body.compare),
+              },
+            );
+            return jsonResponse({ ok: true, ...report });
           } catch (err) {
             return errorResponse(err);
           }

@@ -41,6 +41,10 @@ import {
 } from "../shared/domain";
 import { findLayoutPreset, LAYOUT_PRESETS } from "../shared/layoutPresets";
 import {
+  evaluatePageLetteringGeometry,
+  evaluatePanelLetteringGeometry,
+} from "../shared/letteringQuality";
+import {
   detectSharedBoundaries,
   moveBoundaryAlongNormal,
   slantSharedBoundary,
@@ -2243,8 +2247,19 @@ export class CommandEngine {
 
         const buildSolverItemsForFontSizes = (
           fontSizeByItemId: Map<string, number>,
-        ): DialogueAutoLayoutItem[] =>
-          resolvedItems.map((entry, index) => {
+          guidedPanelIds?: ReadonlySet<string>,
+        ): DialogueAutoLayoutItem[] => {
+          const panelItemIndex = new Map<string, number>();
+          const panelItemTotals = new Map<string, number>();
+          for (const entry of resolvedItems) {
+            if (entry.preferredPanelId) {
+              panelItemTotals.set(
+                entry.preferredPanelId,
+                (panelItemTotals.get(entry.preferredPanelId) ?? 0) + 1,
+              );
+            }
+          }
+          return resolvedItems.map((entry, index) => {
             const { raw: item, preferredPanelId } = entry;
             const prefPanel = preferredPanelId
               ? panelById.get(preferredPanelId)
@@ -2272,6 +2287,41 @@ export class CommandEngine {
                 undefined,
                 entry.balloonStyle,
               );
+            let preferredCenter = item.preferredCenter
+              ? {
+                  x: item.preferredCenter[0],
+                  y: item.preferredCenter[1],
+                }
+              : undefined;
+            if (
+              !preferredCenter &&
+              preferredPanelId &&
+              prefPanel &&
+              guidedPanelIds?.has(preferredPanelId)
+            ) {
+              const localIdx = panelItemIndex.get(preferredPanelId) ?? 0;
+              panelItemIndex.set(preferredPanelId, localIdx + 1);
+              const totalInPanel = Math.max(
+                1,
+                panelItemTotals.get(preferredPanelId) ?? 1,
+              );
+              const t =
+                totalInPanel === 1 ? 0.5 : localIdx / (totalInPanel - 1);
+              const [px0, py0, px1, py1] = panelBounds(prefPanel.shape);
+              const pw = Math.max(1e-4, px1 - px0);
+              const ph = Math.max(1e-4, py1 - py0);
+              const gx =
+                layout.readingDirection === "rtl"
+                  ? px0 + pw * (0.82 - 0.64 * t)
+                  : px0 + pw * (0.18 + 0.64 * t);
+              const gy = py0 + ph * (0.2 + 0.55 * t);
+              preferredCenter = { x: gx, y: gy };
+            } else if (preferredPanelId) {
+              panelItemIndex.set(
+                preferredPanelId,
+                (panelItemIndex.get(preferredPanelId) ?? 0) + 1,
+              );
+            }
             return {
               placementId: item.id,
               lineId: item.id,
@@ -2284,14 +2334,7 @@ export class CommandEngine {
               orderIndex: index + 1,
               preferredPanelId,
               ...(speakerAnchor ? { speakerAnchor } : {}),
-              ...(item.preferredCenter
-                ? {
-                    preferredCenter: {
-                      x: item.preferredCenter[0],
-                      y: item.preferredCenter[1],
-                    },
-                  }
-                : {}),
+              ...(preferredCenter ? { preferredCenter } : {}),
               sizeVariants: buildBalloonSizeVariants(item.text, {
                 writingMode: entry.writingMode,
                 fontSize: effectiveFontSize,
@@ -2299,19 +2342,25 @@ export class CommandEngine {
               }),
             };
           });
+        };
 
-        const FONT_STEP_LADDER = [0.022, 0.019, 0.0165, 0.0145] as const;
+        const FONT_STEP_LADDER = [
+          0.022, 0.019, 0.0165, 0.0145, 0.0125,
+        ] as const;
         const maxPanelCoverageRatio = command.maxPanelCoverageRatio ?? 0.46;
         let currentFontSizes = new Map<string, number>(
           resolvedItems.map((e) => [e.raw.id, e.baseFontSize]),
         );
         const resolvedById = new Map(resolvedItems.map((e) => [e.raw.id, e]));
 
-        const solveWithFontSizes = (fontMap: Map<string, number>) =>
+        const solveWithFontSizes = (
+          fontMap: Map<string, number>,
+          guidedPanelIds?: ReadonlySet<string>,
+        ) =>
           runDialogueAutoLayout({
             layout,
             existingObjects: [],
-            items: buildSolverItemsForFontSizes(fontMap),
+            items: buildSolverItemsForFontSizes(fontMap, guidedPanelIds),
             seed: command.seed,
             avoidZones: allAvoidZones,
             maxPanelCoverageRatio,
@@ -2319,31 +2368,51 @@ export class CommandEngine {
             allowPageMarginOverhang: true,
           });
 
-        const countDiscrepantPanels = (
+        interface SolvedQualitySummary {
+          unplacedCount: number;
+          reversalPanels: Set<string>;
+          overcrowdedPanels: Set<string>;
+          overlapPanels: Set<string>;
+          discrepantFontPanels: Set<string>;
+          problemPanels: Set<string>;
+          warningCount: number;
+          avgFontSize: number;
+        }
+
+        const evaluateSolvedQuality = (
           result: ReturnType<typeof runDialogueAutoLayout>,
           fontMap: Map<string, number>,
-        ): Set<string> => {
-          const crowdedPanels = new Set<string>();
+        ): SolvedQualitySummary => {
+          const reversalPanels = new Set<string>();
+          const overcrowdedPanels = new Set<string>();
+          const overlapPanels = new Set<string>();
+          const discrepantFontPanels = new Set<string>();
+          const problemPanels = new Set<string>();
+
           for (const unplacedId of result.unplacedPlacementIds) {
             const pid = resolvedById.get(unplacedId)?.preferredPanelId;
-            if (pid) crowdedPanels.add(pid);
+            if (pid) problemPanels.add(pid);
           }
+
           const objMap = new Map(result.objects.map((o) => [o.id, o]));
-          const byPanel = new Map<
+          const byPanelFont = new Map<
             string,
             Array<{ effectiveFs: number; fittedFs: number }>
           >();
-          for (const assignment of result.assignments) {
+          const byPanelTempBalloons = new Map<string, SpecBalloonV04[]>();
+
+          result.assignments.forEach((assignment, idx) => {
             const pid = assignment.panelId;
-            if (!pid) continue;
+            if (!pid) return;
             const obj = objMap.get(assignment.objectId);
             const entry = resolvedById.get(assignment.placementId);
             if (
               !obj ||
               !entry ||
               (obj.kind !== "balloon" && obj.kind !== "box")
-            )
-              continue;
+            ) {
+              return;
+            }
             const shape = resolveBalloonShapeForItem(
               obj,
               entry.shape,
@@ -2359,43 +2428,141 @@ export class CommandEngine {
                 shape,
               },
             );
-            const list = byPanel.get(pid) ?? [];
-            list.push({ effectiveFs, fittedFs });
-            byPanel.set(pid, list);
-          }
-          for (const [pid, list] of byPanel.entries()) {
+            const fontList = byPanelFont.get(pid) ?? [];
+            fontList.push({ effectiveFs, fittedFs });
+            byPanelFont.set(pid, fontList);
+
+            const tempList = byPanelTempBalloons.get(pid) ?? [];
+            tempList.push({
+              id: obj.id,
+              panelId: pid,
+              order: idx + 1,
+              shape,
+              center: [obj.position.x, obj.position.y],
+              size: [obj.size.x, obj.size.y],
+              rotation: obj.rotation,
+              tail: null,
+              speakerCastId: entry.raw.speakerCastId ?? null,
+              speakerLabel: entry.raw.speakerLabel?.trim() || null,
+              dialogueLineId: entry.raw.id,
+              text: entry.raw.text,
+              writingMode: entry.writingMode,
+              fontId: "default",
+              fontSize: effectiveFs,
+              fill: obj.fill,
+              strokeColor: obj.strokeColor,
+              strokeWidth: obj.strokeWidth,
+            });
+            byPanelTempBalloons.set(pid, tempList);
+          });
+
+          for (const [pid, list] of byPanelFont.entries()) {
             if (list.length < 2) continue;
             const maxEff = Math.max(...list.map((v) => v.effectiveFs));
             const minFit = Math.min(...list.map((v) => v.fittedFs));
             if (minFit < maxEff * 0.78) {
-              crowdedPanels.add(pid);
+              discrepantFontPanels.add(pid);
+              problemPanels.add(pid);
             }
           }
-          return crowdedPanels;
+
+          for (const [pid, tempBalloons] of byPanelTempBalloons.entries()) {
+            const panel = panelById.get(pid);
+            if (!panel) continue;
+            const panelSfx = currentPage.spec.sfx.filter(
+              (s) => s.panelId === pid,
+            );
+            const geom = evaluatePanelLetteringGeometry(
+              panel,
+              tempBalloons,
+              panelSfx,
+              currentPage.spec.page.readingDirection,
+            );
+            if (geom.reversals.length > 0) {
+              reversalPanels.add(pid);
+              problemPanels.add(pid);
+            }
+            if (geom.overcrowded) {
+              overcrowdedPanels.add(pid);
+              problemPanels.add(pid);
+            }
+            if (geom.hasSfxOverlap || geom.hasHeadOverlap) {
+              overlapPanels.add(pid);
+              problemPanels.add(pid);
+            }
+          }
+
+          const fontValues = [...fontMap.values()];
+          const avgFontSize =
+            fontValues.length > 0
+              ? fontValues.reduce((s, v) => s + v, 0) / fontValues.length
+              : DEFAULT_AUTO_BALLOON_FONT_SIZE;
+
+          return {
+            unplacedCount: result.unplacedPlacementIds.length,
+            reversalPanels,
+            overcrowdedPanels,
+            overlapPanels,
+            discrepantFontPanels,
+            problemPanels,
+            warningCount: result.warnings.length,
+            avgFontSize,
+          };
         };
 
-        let solved = solveWithFontSizes(currentFontSizes);
-        let bestSolved = solved;
-        let bestFontSizes = new Map(currentFontSizes);
-        let bestCrowdedCount = countDiscrepantPanels(
-          solved,
-          currentFontSizes,
-        ).size;
+        const isQualityBetter = (
+          candidate: SolvedQualitySummary,
+          incumbent: SolvedQualitySummary,
+        ): boolean => {
+          if (candidate.unplacedCount !== incumbent.unplacedCount) {
+            return candidate.unplacedCount < incumbent.unplacedCount;
+          }
+          if (candidate.reversalPanels.size !== incumbent.reversalPanels.size) {
+            return (
+              candidate.reversalPanels.size < incumbent.reversalPanels.size
+            );
+          }
+          if (
+            candidate.overcrowdedPanels.size !==
+            incumbent.overcrowdedPanels.size
+          ) {
+            return (
+              candidate.overcrowdedPanels.size <
+              incumbent.overcrowdedPanels.size
+            );
+          }
+          if (candidate.overlapPanels.size !== incumbent.overlapPanels.size) {
+            return candidate.overlapPanels.size < incumbent.overlapPanels.size;
+          }
+          if (
+            candidate.discrepantFontPanels.size !==
+            incumbent.discrepantFontPanels.size
+          ) {
+            return (
+              candidate.discrepantFontPanels.size <
+              incumbent.discrepantFontPanels.size
+            );
+          }
+          if (candidate.warningCount !== incumbent.warningCount) {
+            return candidate.warningCount < incumbent.warningCount;
+          }
+          return candidate.avgFontSize > incumbent.avgFontSize + 1e-5;
+        };
 
-        // 過密コマで未配置や兄弟間フォント極小化が起きた場合、同一コマのフォントサイズを揃えて自動再試行
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          const crowdedPanels = countDiscrepantPanels(solved, currentFontSizes);
-          if (crowdedPanels.size === 0) break;
+        const stepDownFontsForPanels = (
+          baseMap: Map<string, number>,
+          panelIds: ReadonlySet<string>,
+        ): { nextMap: Map<string, number>; steppedAny: boolean } => {
           let steppedAny = false;
-          const nextFontSizes = new Map(currentFontSizes);
-          for (const pid of crowdedPanels) {
+          const nextMap = new Map(baseMap);
+          for (const pid of panelIds) {
             const panelEntries = resolvedItems.filter(
-              (e) => e.preferredPanelId === pid,
+              (e) => e.preferredPanelId === pid && e.baseFontSize <= 0.03,
             );
             if (panelEntries.length === 0) continue;
             const currentMax = Math.max(
               ...panelEntries.map(
-                (e) => nextFontSizes.get(e.raw.id) ?? e.baseFontSize,
+                (e) => nextMap.get(e.raw.id) ?? e.baseFontSize,
               ),
             );
             const nextTier = FONT_STEP_LADDER.find(
@@ -2404,33 +2571,65 @@ export class CommandEngine {
             if (nextTier === undefined) continue;
             for (const entry of panelEntries) {
               const targetFs = Math.min(entry.baseFontSize, nextTier);
-              const prevFs =
-                nextFontSizes.get(entry.raw.id) ?? entry.baseFontSize;
+              const prevFs = nextMap.get(entry.raw.id) ?? entry.baseFontSize;
               if (targetFs < prevFs - 1e-4) {
-                nextFontSizes.set(entry.raw.id, targetFs);
+                nextMap.set(entry.raw.id, targetFs);
                 steppedAny = true;
               }
             }
           }
-          if (!steppedAny) break;
-          currentFontSizes = nextFontSizes;
-          solved = solveWithFontSizes(currentFontSizes);
-          const nextCrowdedCount = countDiscrepantPanels(
-            solved,
+          return { nextMap, steppedAny };
+        };
+
+        let solved = solveWithFontSizes(currentFontSizes);
+        let bestSolved = solved;
+        let bestFontSizes = new Map(currentFontSizes);
+        let bestQuality = evaluateSolvedQuality(solved, currentFontSizes);
+
+        // Phase 6 決定論的リトライ (1): 未配置・読み順逆流・過密（48%超）・SFX/頭部重複・兄弟フォント乖離があるコマを段階縮小
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          const curQuality = evaluateSolvedQuality(solved, currentFontSizes);
+          if (curQuality.problemPanels.size === 0) break;
+          const { nextMap, steppedAny } = stepDownFontsForPanels(
             currentFontSizes,
-          ).size;
-          const isBetter =
-            solved.unplacedPlacementIds.length <
-              bestSolved.unplacedPlacementIds.length ||
-            (solved.unplacedPlacementIds.length ===
-              bestSolved.unplacedPlacementIds.length &&
-              (nextCrowdedCount < bestCrowdedCount ||
-                (nextCrowdedCount === bestCrowdedCount &&
-                  solved.warnings.length < bestSolved.warnings.length)));
-          if (isBetter) {
+            curQuality.problemPanels,
+          );
+          if (!steppedAny) break;
+          currentFontSizes = nextMap;
+          solved = solveWithFontSizes(currentFontSizes);
+          const nextQuality = evaluateSolvedQuality(solved, currentFontSizes);
+          if (isQualityBetter(nextQuality, bestQuality)) {
             bestSolved = solved;
             bestFontSizes = new Map(currentFontSizes);
-            bestCrowdedCount = nextCrowdedCount;
+            bestQuality = nextQuality;
+          }
+        }
+
+        // Phase 6 決定論的リトライ (2): 縮小後も読み順逆流が残るコマに対し、右上→左下ガイド優先位置を与えて再配置
+        if (bestQuality.reversalPanels.size > 0) {
+          const guidedPanels = new Set(bestQuality.reversalPanels);
+          const guidedFontCandidates: Array<Map<string, number>> = [
+            new Map(bestFontSizes),
+          ];
+          const stepped = stepDownFontsForPanels(bestFontSizes, guidedPanels);
+          if (stepped.steppedAny) {
+            guidedFontCandidates.push(stepped.nextMap);
+          }
+          for (const fontCandidate of guidedFontCandidates) {
+            const guidedSolved = solveWithFontSizes(
+              fontCandidate,
+              guidedPanels,
+            );
+            const guidedQuality = evaluateSolvedQuality(
+              guidedSolved,
+              fontCandidate,
+            );
+            if (isQualityBetter(guidedQuality, bestQuality)) {
+              bestSolved = guidedSolved;
+              bestFontSizes = new Map(fontCandidate);
+              bestQuality = guidedQuality;
+              if (bestQuality.reversalPanels.size === 0) break;
+            }
           }
         }
 
@@ -2604,6 +2803,8 @@ export class CommandEngine {
             }
           }
         }
+        // 読み順逆流・過密占有率（48%超）が残存している場合は Phase 6 決定論的警告を付与
+        const letteringGeomReport = evaluatePageLetteringGeometry(nextSpec);
         return {
           commandType: command.type,
           projectId: command.projectId,
@@ -2614,6 +2815,7 @@ export class CommandEngine {
             ...diagnostics,
             ...extraDiagnostics,
             ...proximityWarnings,
+            ...letteringGeomReport.diagnostics,
           ],
           logEntry,
         };

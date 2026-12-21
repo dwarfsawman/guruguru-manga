@@ -1,7 +1,7 @@
 /**
- * 純粋 TypeScript + `Bun.inflateSync` による 8-bit PNG マスク統計計算（`maskAreaRatio`, `detectedNormalizedBBox`）。
- * Bun 1.5 の `Bun.Image` には `.raw()` がないため、SAM3 出力マスク PNG の面積比・BBox を
- * サブプロセスなしで高速かつ決定論的に算出する。
+ * 純粋 TypeScript + `node:zlib` (`inflateSync`) による 8-bit PNG デコード・マスク統計・矩形クロップ。
+ * Bun 1.5 の `Bun.Image` には `.raw()` / `.crop()` がないため、SAM3 マスク統計算出および
+ * Phase 7 のコマ単位クロップ（Before/After JEV 視覚写植監査用）を外部依存なしで決定論的に実行する。
  */
 
 import { inflateSync } from "node:zlib";
@@ -13,6 +13,14 @@ export interface PngMaskStats {
   totalPixels: number;
   maskAreaRatio: number;
   detectedNormalizedBBox: [number, number, number, number] | null;
+}
+
+export interface DecodedPngImage {
+  width: number;
+  height: number;
+  channels: 1 | 2 | 3 | 4;
+  /** Row-major raw pixel bytes (`width * height * channels`). */
+  data: Uint8Array;
 }
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -27,10 +35,8 @@ function paethPredictor(a: number, b: number, c: number): number {
   return c;
 }
 
-export function computePngMaskStats(
-  pngBytes: Uint8Array,
-  threshold = 128,
-): PngMaskStats {
+/** 8-bit 非インターレース PNG を生ピクセルバッファへデコードする。 */
+export function decodePngRaw(pngBytes: Uint8Array): DecodedPngImage {
   if (pngBytes.byteLength < 33) {
     throw new Error("PNG buffer too small");
   }
@@ -79,11 +85,11 @@ export function computePngMaskStats(
 
   if (width === 0 || height === 0 || bitDepth !== 8) {
     throw new Error(
-      `Unsupported PNG mask format (${width}x${height}, bitDepth=${bitDepth}, colorType=${colorType})`,
+      `Unsupported PNG format (${width}x${height}, bitDepth=${bitDepth}, colorType=${colorType})`,
     );
   }
 
-  const channels =
+  const channels: 1 | 2 | 3 | 4 =
     colorType === 0
       ? 1
       : colorType === 2
@@ -105,12 +111,7 @@ export function computePngMaskStats(
   const stride = width * channels;
   const prevRow = new Uint8Array(stride);
   const curRow = new Uint8Array(stride);
-
-  let fgCount = 0;
-  let minX = width;
-  let minY = height;
-  let maxX = -1;
-  let maxY = -1;
+  const out = new Uint8Array(width * height * channels);
 
   for (let y = 0; y < height; y += 1) {
     const rowOffset = y * (stride + 1);
@@ -127,26 +128,47 @@ export function computePngMaskStats(
       else if (filter === 4) val = (raw + paethPredictor(a, b, c)) & 0xff;
       curRow[i] = val;
     }
+    out.set(curRow, y * stride);
+    prevRow.set(curRow);
+  }
 
+  return { width, height, channels, data: out };
+}
+
+export function computePngMaskStats(
+  pngBytes: Uint8Array,
+  threshold = 128,
+): PngMaskStats {
+  const { width, height, channels, data } = decodePngRaw(pngBytes);
+  const stride = width * channels;
+
+  let fgCount = 0;
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < height; y += 1) {
+    const rowBase = y * stride;
     for (let x = 0; x < width; x += 1) {
-      const base = x * channels;
+      const base = rowBase + x * channels;
       const intensity =
         channels === 1
-          ? curRow[base]!
+          ? data[base]!
           : channels === 2
-            ? Math.min(curRow[base]!, curRow[base + 1]!)
+            ? Math.min(data[base]!, data[base + 1]!)
             : channels === 3
               ? Math.round(
-                  0.299 * curRow[base]! +
-                    0.587 * curRow[base + 1]! +
-                    0.114 * curRow[base + 2]!,
+                  0.299 * data[base]! +
+                    0.587 * data[base + 1]! +
+                    0.114 * data[base + 2]!,
                 )
-              : curRow[base + 3]! === 0
+              : data[base + 3]! === 0
                 ? 0
                 : Math.round(
-                    0.299 * curRow[base]! +
-                      0.587 * curRow[base + 1]! +
-                      0.114 * curRow[base + 2]!,
+                    0.299 * data[base]! +
+                      0.587 * data[base + 1]! +
+                      0.114 * data[base + 2]!,
                   );
       if (intensity >= threshold) {
         fgCount += 1;
@@ -156,7 +178,6 @@ export function computePngMaskStats(
         if (y > maxY) maxY = y;
       }
     }
-    prevRow.set(curRow);
   }
 
   const totalPixels = width * height;
@@ -171,6 +192,74 @@ export function computePngMaskStats(
         ? [minX / width, minY / height, (maxX + 1) / width, (maxY + 1) / height]
         : null,
   };
+}
+
+/**
+ * PNG バイト列から指定矩形 `[x, y, width, height]` を切り出して PNG として返す。
+ * 透明画素は白背景へ合成する（漫画コマ検品用途）。
+ */
+export async function cropPngRect(
+  pngBytes: Uint8Array,
+  rectPx: readonly [number, number, number, number],
+): Promise<Uint8Array> {
+  const decoded = decodePngRaw(pngBytes);
+  const rx = Math.max(0, Math.min(decoded.width - 1, Math.floor(rectPx[0])));
+  const ry = Math.max(0, Math.min(decoded.height - 1, Math.floor(rectPx[1])));
+  const rw = Math.max(1, Math.min(decoded.width - rx, Math.ceil(rectPx[2])));
+  const rh = Math.max(1, Math.min(decoded.height - ry, Math.ceil(rectPx[3])));
+
+  // 24-bit top-down BMP (BGR) を構築して Bun.Image で PNG 化する
+  const rowStride = Math.ceil((rw * 3) / 4) * 4;
+  const pixelBytes = rowStride * rh;
+  const headerSize = 54;
+  const buf = new Uint8Array(headerSize + pixelBytes);
+  const view = new DataView(buf.buffer);
+  buf[0] = 0x42;
+  buf[1] = 0x4d;
+  view.setUint32(2, headerSize + pixelBytes, true);
+  view.setUint32(10, headerSize, true);
+  view.setUint32(14, 40, true);
+  view.setInt32(18, rw, true);
+  view.setInt32(22, -rh, true);
+  view.setUint16(26, 1, true);
+  view.setUint16(28, 24, true);
+  view.setUint32(34, pixelBytes, true);
+
+  const srcStride = decoded.width * decoded.channels;
+  const { data, channels } = decoded;
+
+  for (let y = 0; y < rh; y += 1) {
+    const srcRow = (ry + y) * srcStride;
+    const dstRow = headerSize + y * rowStride;
+    for (let x = 0; x < rw; x += 1) {
+      const s = srcRow + (rx + x) * channels;
+      let r: number;
+      let g: number;
+      let b: number;
+      if (channels === 1) {
+        r = g = b = data[s]!;
+      } else if (channels === 2) {
+        const gray = data[s]!;
+        const a = data[s + 1]! / 255;
+        r = g = b = Math.round(gray * a + 255 * (1 - a));
+      } else if (channels === 3) {
+        r = data[s]!;
+        g = data[s + 1]!;
+        b = data[s + 2]!;
+      } else {
+        const a = data[s + 3]! / 255;
+        r = Math.round(data[s]! * a + 255 * (1 - a));
+        g = Math.round(data[s + 1]! * a + 255 * (1 - a));
+        b = Math.round(data[s + 2]! * a + 255 * (1 - a));
+      }
+      const d = dstRow + x * 3;
+      buf[d] = b;
+      buf[d + 1] = g;
+      buf[d + 2] = r;
+    }
+  }
+
+  return await new Bun.Image(buf).png({ compressionLevel: 6 }).bytes();
 }
 
 /** テストおよびダミー生成用の単一矩形バイナリマスク PNG（8-bit グレースケール）を生成する。 */
