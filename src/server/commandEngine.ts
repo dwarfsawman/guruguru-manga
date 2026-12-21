@@ -452,8 +452,15 @@ function shouldSuppressBalloonTail(params: {
 }): boolean {
   if (params.objKind === "box") return true;
   if (params.semanticKind === "narration") return true;
-  if (params.shape === "caption" || params.shape === "roundRect") return true;
   if (
+    params.shape === "caption" ||
+    params.shape === "roundRect" ||
+    params.shape === "jagged"
+  ) {
+    return true;
+  }
+  if (
+    params.balloonStyle === "shout" ||
     params.balloonStyle === "vo" ||
     params.balloonStyle === "caption" ||
     params.balloonStyle === "monitor" ||

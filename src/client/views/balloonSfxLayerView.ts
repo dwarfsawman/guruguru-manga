@@ -36,7 +36,7 @@ function toBalloonObject(b: SpecPageV04["balloons"][number]): BalloonObject {
     fill: b.fill,
     strokeColor: b.strokeColor,
     strokeWidth: b.strokeWidth,
-    ...(b.tail
+    ...(b.tail && shape !== "jagged"
       ? {
           tail: {
             tip: { x: b.tail.tip[0], y: b.tail.tip[1] },

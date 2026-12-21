@@ -16,7 +16,9 @@ import {
   PRINCIPAL_REQUIRED_REFERENCE_ROLES,
   SUPPORTING_REQUIRED_REFERENCE_ROLES,
   type BodyFacing8,
+  type CastBalloonStylePreference,
   type CastTier,
+  type CastVoiceProfile,
   type ReferenceRole,
 } from "../shared/domain";
 import { extractLayoutFeatures } from "../shared/layoutFeatures";
@@ -91,6 +93,8 @@ function parseArgv(argv: readonly string[]): ParsedFlags {
       key === "allow-breakout" ||
       key === "compare" ||
       key === "clear" ||
+      key === "compact" ||
+      key === "prefer-diagonal" ||
       (subcommand === null && key !== "server");
     if (!isBooleanFlag && next !== undefined && !next.startsWith("--")) {
       flags.set(key, next);
@@ -193,6 +197,7 @@ interface LayoutCatalogEntry {
   emphasizedSlotOrder: number | null;
   figureSlotOrder: number | null;
   hasBleed: boolean;
+  hasDiagonal: boolean;
   areaShares: number[];
   slotAspectRatios: number[];
 }
@@ -226,10 +231,11 @@ function buildLayoutCatalogSpec(): {
       const areaShares = (layoutAreaProfile(desc.id) ?? []).map((share) =>
         Number(share.toFixed(3)),
       );
-      const slotAspectRatios = preset
-        ? extractLayoutFeatures(desc.id, preset.layout).slots.map(
-            (slot) => slot.aspectRatio,
-          )
+      const features = preset
+        ? extractLayoutFeatures(desc.id, preset.layout)
+        : null;
+      const slotAspectRatios = features
+        ? features.slots.map((slot) => slot.aspectRatio)
         : [];
       return {
         id: desc.id,
@@ -239,6 +245,7 @@ function buildLayoutCatalogSpec(): {
         emphasizedSlotOrder: emphasizedIdx !== null ? emphasizedIdx + 1 : null,
         figureSlotOrder: desc.figureSlot ?? null,
         hasBleed,
+        hasDiagonal: features?.hasDiagonal ?? false,
         areaShares,
         slotAspectRatios,
       };
@@ -322,6 +329,9 @@ const WORKFLOW_SPEC = {
     ] as const,
     writingMode: ["vertical-rl", "horizontal-tb"] as const,
     sfxStage: ["draft", "clean"] as const,
+    sfxStyle: [...SFX_STYLES],
+    sfxOrientation: [...SFX_ORIENTATIONS],
+    sfxHaloStyle: [...SFX_HALO_STYLES],
     toneMode: ["color", "grayscale", "halftone"] as const,
     decisionModel: ["gemini-decision-2", "jev-1.16.0"] as const,
   },
@@ -343,9 +353,17 @@ const WORKFLOW_SPEC = {
     rubyNotation:
       "Use ｜親文字《ルビ》 (explicit pipe supports any ruby) or 漢字《かな》 (implicit Han ruby matches kana only, so codenames like 企業連合《AEGIS》 and 機動兵器《WHITE RABBIT》 stay literal).",
     sfxCoordinateRule:
-      "Always run upsert-sfx before auto-balloons so the balloon solver automatically avoids SFX boxes. --panel-center uses panel-relative [0..1], while --size <w,h> uses page-width normalized units (e.g. 0.24,0.10) and is auto-clamped inside the owning panel.",
+      "Always run upsert-sfx before auto-balloons so the balloon solver treats SFX boxes as hard avoid zones. --panel-center uses panel-relative [0..1], while --size <w,h> uses page-width normalized units (e.g. 0.24,0.10). SFX placed on a face/head or full-body torso centerline are auto-nudged with warning sfx-subject-nudged.",
+    sfxSubtractionAndStylingRule:
+      "Apply subtraction: omit SFX when explosions, gunfire, or eye glints already read visually (keep <= max(3, ceil(panels * 0.65)) per page to avoid sfx-overcrowding). Acoustic styles (--style auto|impact|sharp|electronic|rumble|subtle) automatically select distinct fonts, shear/crescendo/tremor, and luminance-adaptive halos (--halo-style auto|solid|thin_invert|soft_glow|none) that invert black-on-dark into white ink + thin dark outline or soft glow.",
+    freeFormAndDiagonalLayoutRule:
+      "For action/climax pages, pass --prefer-diagonal to match-layouts (9 diagonal/asymmetric/insert presets across 2..6 panels), cut arbitrary diagonal dividers via split-panel --angle <-45..45> [--ratio 0.5] (or --line), and adjust shared gutters from get-page (.sharedBoundaries) via slide-boundary / slant-boundary.",
     protrusionBreakoutRule:
-      'Pass protrusionEdges (e.g. ["top", "right"]) in match-layouts demands so slots with interior clearance win. Call set-protrusion first with --margin large enough to fit the breakout (e.g. 0.10..0.14 when pawn ry1=-0.16), then place a StagePawn with --allow-breakout.',
+      'Pass protrusionEdges (e.g. ["top", "right"]) in match-layouts demands so slots with interior clearance win. Either keep overscan inside the gutter (~0.015..0.025) or commit to a bold intentional overlap (>= 0.06, avoiding shallow <0.045 slivers into neighbor panels). Rust export automatically clips accidental shallow micro-slivers into neighboring panels while preserving gutter and deep breakouts.',
+    castVoiceProfileRule:
+      "Set --balloon-style, --telecom-style, and --writing-mode on upsert-cast so every character/AI/radio voice keeps consistent balloon styling episode-wide without repeating overrides on every line.",
+    propAndConditionContinuityRule:
+      "Use upsert-section --cast-conditions and --prop-scales (or --prop-specs) for injury/clothing damage continuity and fixed prop physical scales (single unique instance enforcement). Scope props per panel via update-panel --active-props <id1,id2|none|inherit> and upsert-pawn --held-prop / --condition.",
     backgroundAnchorKeyRule:
       'Bind StorySection --bg-anchors with key "establishing=<bgSlotId>" (the default fallback viewTag key). Use --view-tag on update-panel for camera angle/background anchor lookup ("establishing", "reverse", etc.), and put beat action details in pawn --pose notes.',
     speakerBindingRule:
@@ -353,7 +371,7 @@ const WORKFLOW_SPEC = {
     variantAppearanceSyntax:
       'In upsert-cast --prompt, put shared invariant traits before the first semicolon and variant-specific outfits after labeled semicolons (e.g. "silver bob hair, violet eyes; young_pilot: white lunar plugsuit and helmet; courier: bare-headed, dark leather jacket").',
     panelIdAliasRule:
-      "In auto-balloons JSON items, both panelId and preferredPanelId are accepted (preferredPanelId takes precedence if both are set). Optional preferredCenter: [x, y] hints narration/footer placement. Persisted SAM3 detectedFaceAvoidZones and pawn upper-head zones are merged automatically.",
+      "In auto-balloons JSON items, both panelId and preferredPanelId are accepted (preferredPanelId takes precedence if both are set). Optional preferredCenter: [x, y] hints narration/footer placement. Persisted SAM3 detectedFaceAvoidZones and pawn upper-head zones are merged automatically. Shout/jagged burst balloons automatically suppress tails (tail=null).",
   },
   layoutCatalog: buildLayoutCatalogSpec(),
   castTierGate: {
@@ -381,6 +399,8 @@ const WORKFLOW_SPEC = {
       "For actor=agent, panels with shotScale=closeup allow at most 1 StagePawn (returns HTTP 422 otherwise; use medium/wide for multi-character shots).",
     optimisticLocking:
       "Every page mutation requires --expected-version <v>. Check outcome.page.version after each command; on 409 version-conflict, read latestPage.version and retry.",
+    nonBlockingQualityWarnings:
+      "Inspect outcome.diagnostics warnings: sfx-subject-nudged, sfx-overcrowding, balloon-face-overlap, balloon-sfx-overlap, mixed-system-writing-mode, protrusion-shallow-neighbor-overlap, monotonous-page-staging, closeup-fullbody-mismatch.",
   },
   subagentDelegationPolicy: {
     forbidReadingSourceDirs: ["src/", "native/"] as const,
@@ -537,8 +557,10 @@ function formatWorkflowText(): string {
     `  - semanticKind: ${WORKFLOW_SPEC.enums.semanticKind.join(" | ")} | writingMode: ${WORKFLOW_SPEC.enums.writingMode.join(" | ")}`,
     `  - balloonStyle: ${WORKFLOW_SPEC.enums.balloonStyle.join(" | ")}`,
     `  - balloonShape: ${WORKFLOW_SPEC.enums.balloonShape.join(" | ")}`,
-    `  - sfxStage: ${WORKFLOW_SPEC.enums.sfxStage.join(" | ")} | toneMode: ${WORKFLOW_SPEC.enums.toneMode.join(" | ")} | decisionModel: ${WORKFLOW_SPEC.enums.decisionModel.join(" | ")}`,
-    `  - Panels/page: supported 1..6, recommended 3..5 | Balloons: sweet spot 4..28 chars, fontSize default 0.022 (min 0.012, retry 0.0185 -> 0.016 -> 0.014 -> 0.012)`,
+    `  - sfxStage: ${WORKFLOW_SPEC.enums.sfxStage.join(" | ")} | sfxStyle: ${WORKFLOW_SPEC.enums.sfxStyle.join(" | ")} | sfxOrientation: ${WORKFLOW_SPEC.enums.sfxOrientation.join(" | ")} | sfxHaloStyle: ${WORKFLOW_SPEC.enums.sfxHaloStyle.join(" | ")}`,
+    `  - toneMode: ${WORKFLOW_SPEC.enums.toneMode.join(" | ")} | decisionModel: ${WORKFLOW_SPEC.enums.decisionModel.join(" | ")}`,
+    `  - Panels/page: supported 1..6, recommended 3..5 | Balloons: sweet spot 4..28 chars, fontSize default 0.022 (auto sibling step-down & margin overhang active)`,
+    `  - Free-form layouts: match-layouts --prefer-diagonal | split-panel --angle <deg> [--ratio 0.5] | slide-boundary | slant-boundary`,
     `  - Figure slot rule: ${WORKFLOW_SPEC.layoutCatalog.figureSlotRule}`,
     "",
     "Built-in Presets by Panel Count (use `bun run cli presets --panel-count <1..6>` for live orderedPanels geometry):",
@@ -547,7 +569,7 @@ function formatWorkflowText(): string {
         `  - ${count} panel(s): ${entries
           .map(
             (e) =>
-              `${e.id}${e.figureSlotOrder !== null ? ` [figure=#${e.figureSlotOrder}]` : ""}${e.hasBleed ? " [bleed]" : ""}`,
+              `${e.id}${e.figureSlotOrder !== null ? ` [figure=#${e.figureSlotOrder}]` : ""}${e.hasDiagonal ? " [diagonal]" : ""}${e.hasBleed ? " [bleed]" : ""}`,
           )
           .join(", ")}`,
     ),
@@ -576,10 +598,15 @@ const COMMAND_SCHEMA_EXAMPLES: Record<string, Record<string, unknown>> = {
     type: "upsert-cast",
     projectId: "my_ep01",
     cast: {
-      id: "alice",
-      name: "アリス",
-      tier: "principal",
-      appearancePrompt: "short silver-gray hair, black jacket, determined eyes",
+      id: "mira",
+      name: "ミラ",
+      tier: "supporting",
+      appearancePrompt: "holographic translucent cyan AI interface avatar",
+      voiceProfile: {
+        balloonStyle: "machine",
+        telecomStyle: "machine",
+        writingMode: "vertical-rl",
+      },
     },
   },
   "upsert-story-section": {
@@ -593,7 +620,15 @@ const COMMAND_SCHEMA_EXAMPLES: Record<string, Record<string, unknown>> = {
       timeOfDayTag: "emergency alert",
       castVariants: { alice: "young_pilot" },
       backgroundAnchors: { establishing: "rslot_bg_est" },
-      propSlotIds: [],
+      propSlotIds: ["rslot_cube"],
+      propSpecs: {
+        mira_cube: {
+          name: "MIRA Black Cube",
+          scaleNote: "palm-sized 8cm cube",
+          unique: true,
+        },
+      },
+      castConditions: { alice: "dislocated left shoulder, torn left sleeve" },
       styleSlotId: null,
     },
   },
@@ -667,6 +702,23 @@ const COMMAND_SCHEMA_EXAMPLES: Record<string, Record<string, unknown>> = {
     shotScale: "wide",
     backgroundMode: "scene",
     viewTag: "establishing",
+    activePropIds: ["mira_cube"],
+  },
+  "slide-shared-boundary": {
+    type: "slide-shared-boundary",
+    projectId: "my_ep01",
+    pageId: "p01",
+    expectedVersion: 2,
+    boundaryId: "boundary-0",
+    delta: 0.04,
+  },
+  "slant-shared-boundary": {
+    type: "slant-shared-boundary",
+    projectId: "my_ep01",
+    pageId: "p01",
+    expectedVersion: 3,
+    boundaryId: "boundary-0",
+    angleDeg: -14,
   },
   "set-panel-protrusion": {
     type: "set-panel-protrusion",
@@ -695,6 +747,8 @@ const COMMAND_SCHEMA_EXAMPLES: Record<string, Record<string, unknown>> = {
       poseNote: "gripping control yoke tightly",
       cameraElevation: "low",
       allowBreakout: true,
+      heldPropId: "mira_cube",
+      conditionNote: "torn left jacket sleeve",
       zOrder: 0,
     },
   },
@@ -746,9 +800,12 @@ const COMMAND_SCHEMA_EXAMPLES: Record<string, Record<string, unknown>> = {
       rotation: -0.08,
       stage: "clean",
       fontId: "default",
-      color: "#111111",
+      sfxStyle: "impact",
+      sfxOrientation: "auto",
+      haloStyle: "auto",
+      color: "#000000",
       haloColor: "#ffffff",
-      haloWidth: 0.008,
+      haloWidth: 0.0055,
       renderedAssetPath: null,
     },
   },
@@ -783,10 +840,10 @@ const SUBCOMMAND_HELP: Record<string, string> = {
   "match-layouts": [
     "match-layouts — Deterministically rank feasible manga presets for a page's panel demands (1..6 panels) and return orderedPanels.",
     "Usage:",
-    "  guruguru-manga-cli match-layouts (--json <demandsJson> | --file <path>) [--previous <presetId>] [--recent <id1,id2>] [--count <n>]",
-    "JSON format (array of demands or object { demands, previousLayoutId?, recentLayoutIds?, count? }):",
-    '  [{"visualScale":"large","totalCharacters":28,"balloonCount":2,"protrusionEdges":["top"]},{"visualScale":"medium","totalCharacters":14,"balloonCount":1}]',
-    'visualScale enum: small | medium | large | splash (optional requiredRole: "figure", optional protrusionEdges: ["top"|"right"|"bottom"|"left"])',
+    "  guruguru-manga-cli match-layouts (--json <demandsJson> | --file <path>) [--prefer-diagonal] [--previous <presetId>] [--recent <id1,id2>] [--count <n>]",
+    "JSON format (array of demands or object { demands, preferDiagonal?, previousLayoutId?, recentLayoutIds?, count? }):",
+    '  [{"visualScale":"large","totalCharacters":28,"balloonCount":2,"preferredAspect":"wide","protrusionEdges":["top"]},{"visualScale":"medium","totalCharacters":14,"balloonCount":1}]',
+    'visualScale enum: small | medium | large | splash (optional preferredAspect: wide|tall|square|any, requiredRole: "figure", protrusionEdges: [...], preferDiagonal: true)',
   ].join("\n"),
   "create-project": [
     "create-project — Create a new manga project and optionally import a .fountain script.",
@@ -794,9 +851,9 @@ const SUBCOMMAND_HELP: Record<string, string> = {
     '  guruguru-manga-cli create-project --id <projectId> --title "<title>" [--script <fountainPath>] [--dir rtl|ltr] [--aspect 182x257] [--compact]',
   ].join("\n"),
   "upsert-cast": [
-    "upsert-cast — Create or update a cast definition in a project.",
+    "upsert-cast — Create or update a cast definition and consistent voiceProfile in a project.",
     "Usage:",
-    '  guruguru-manga-cli upsert-cast --project <id> --id <castId> --name <name> --tier <principal|supporting|mob> --prompt "<base traits; variant1: outfit1; variant2: outfit2>" [--compact]',
+    '  guruguru-manga-cli upsert-cast --project <id> --id <castId> --name <name> --tier <principal|supporting|mob> --prompt "<base traits; variant1: outfit1>" [--balloon-style normal|machine|telecom|thought|shout|vo|caption|monitor] [--telecom-style telecom|machine|normal] [--writing-mode vertical-rl|horizontal-tb] [--compact]',
   ].join("\n"),
   "prepare-references": [
     "prepare-references — Create and approve ReferenceSlots via Command API to satisfy ADR-006 Cast Tier Gate or background/prop/style anchors.",
@@ -807,11 +864,11 @@ const SUBCOMMAND_HELP: Record<string, string> = {
     "Note: Omitting --role with --cast auto-expands all 6 required roles for principal or full_body for supporting. Passing --prompt with --cast appends variant details inside each role's studio framing.",
   ].join("\n"),
   "upsert-section": [
-    "upsert-section — Register or full-overwrite a StorySection consistency memory (location, time, costume variants, background anchors, props, style).",
+    "upsert-section — Register or full-overwrite a StorySection consistency memory (location, time, costume variants, background anchors, props, prop scales, cast conditions, style).",
     "Usage:",
-    '  guruguru-manga-cli upsert-section --project <id> --id <secId> --title <title> [--location <loc>] [--time <time>] [--order <n>] [--cast-variants "alice=courier,kain=base"] [--bg-anchors "establishing=rslot_1"] [--props "rslot_p1,rslot_p2"] [--style-slot <slotId>] [--compact]',
+    '  guruguru-manga-cli upsert-section --project <id> --id <secId> --title <title> [--location <loc>] [--time <time>] [--order <n>] [--cast-variants "alice=courier,kain=base"] [--cast-conditions "alice=torn left sleeve"] [--bg-anchors "establishing=rslot_1"] [--props "rslot_p1,rslot_p2"] [--prop-scales "mira_cube=palm-sized 8cm cube"] [--prop-specs <json>] [--style-slot <slotId>] [--compact]',
     "  guruguru-manga-cli upsert-section --project <id> --file <sectionJsonPath> [--compact]",
-    "Note: Updating an existing section ID performs a full overwrite of fields; always pass all desired --cast-variants, --bg-anchors, --props, and --style-slot values.",
+    "Note: Updating an existing section ID performs a full overwrite of fields; always pass all desired flags.",
   ].join("\n"),
   "create-page": [
     "create-page — Create a new page using a builtin preset, external JSON5 template, or default 3-panel layout.",
@@ -819,9 +876,24 @@ const SUBCOMMAND_HELP: Record<string, string> = {
     "  guruguru-manga-cli create-page --project <id> [--id <pageId>] [--number <n>] [--section <storySectionId>] [--preset <presetId> | --template <json5Path>]",
   ].join("\n"),
   "update-panel": [
-    "update-panel — Atomically update panel staging attributes (shotScale, backgroundMode, viewTag) with CAS optimistic lock.",
+    "update-panel — Atomically update panel staging attributes (shotScale, backgroundMode, viewTag, crop, activePropIds) with CAS optimistic lock.",
     "Usage:",
-    "  guruguru-manga-cli update-panel --project <id> --page <pageId> --expected-version <v> --panel <panelId> [--shot-scale closeup|medium|wide|establishing|none] [--bg-mode scene|effect|blank] [--view-tag <tag|none>]",
+    "  guruguru-manga-cli update-panel --project <id> --page <pageId> --expected-version <v> --panel <panelId> [--shot-scale closeup|medium|wide|establishing|none] [--bg-mode scene|effect|blank] [--view-tag <tag|none>] [--crop <x,y,w,h|none>] [--active-props <id1,id2|none|inherit>]",
+  ].join("\n"),
+  "split-panel": [
+    "split-panel — Cut a panel along an arbitrary straight or diagonal line with constant gutter width.",
+    "Usage:",
+    "  guruguru-manga-cli split-panel --project <id> --page <pageId> --expected-version <v> --panel <panelId> (--line <x1,y1,x2,y2> | --angle <-80..80> [--ratio 0.5] [--axis horizontal|vertical]) [--gutter 0.02] [--new-panel-id <id>]",
+  ].join("\n"),
+  "slide-boundary": [
+    "slide-boundary — Shift a shared gutter boundary (from get-page .sharedBoundaries) along its normal.",
+    "Usage:",
+    "  guruguru-manga-cli slide-boundary --project <id> --page <pageId> --expected-version <v> --boundary <boundaryId> --delta <num>",
+  ].join("\n"),
+  "slant-boundary": [
+    "slant-boundary — Rotate a shared gutter boundary (from get-page .sharedBoundaries) into a constant-width diagonal cut.",
+    "Usage:",
+    "  guruguru-manga-cli slant-boundary --project <id> --page <pageId> --expected-version <v> --boundary <boundaryId> --angle <-40..40>",
   ].join("\n"),
   "set-protrusion": [
     "set-protrusion — Configure or clear partial breakout (protrusion) overscan edges and non-destructive frame knockout halo.",
@@ -832,7 +904,7 @@ const SUBCOMMAND_HELP: Record<string, string> = {
   "upsert-pawn": [
     "upsert-pawn — Place or update a 2D StagePawn inside a panel.",
     "Usage:",
-    "  guruguru-manga-cli upsert-pawn --project <id> --page <pageId> --expected-version <v> --panel <panelId> --id <pawnId> --cast <castId> (--bbox <x1,y1,x2,y2> | --panel-bbox <rx1,ry1,rx2,ry2>) --facing <N|NE|E|SE|S|SW|W|NW> [--pose <note>] [--variant <v>] [--elevation worm|low|eye|high|bird] [--allow-breakout]",
+    "  guruguru-manga-cli upsert-pawn --project <id> --page <pageId> --expected-version <v> --panel <panelId> --id <pawnId> --cast <castId> (--bbox <x1,y1,x2,y2> | --panel-bbox <rx1,ry1,rx2,ry2>) --facing <N|NE|E|SE|S|SW|W|NW> [--pose <note>] [--variant <v>] [--elevation worm|low|eye|high|bird] [--held-prop <idOrTag>] [--condition <note>] [--allow-breakout]",
     "Note: --panel-bbox takes panel-relative [0..1] fractions (e.g. 0.2,0.08,0.8,0.92) and automatically projects them to page coordinates.",
   ].join("\n"),
   "auto-balloons": [
@@ -869,9 +941,9 @@ const SUBCOMMAND_HELP: Record<string, string> = {
     "Panel binding: accepts panelId or preferredPanelId (preferredPanelId wins if both set); optional preferredCenter: [x, y].",
   ].join("\n"),
   "upsert-sfx": [
-    "upsert-sfx — Place or update a 2-stage SFX item on a page (panel-bound SFX are auto-clamped inside parent panel bounds).",
+    "upsert-sfx — Place or update a 2-stage SFX item on a page (auto-clamped inside parent panel and auto-nudged away from face/head & full-body torso centerline).",
     "Usage:",
-    "  guruguru-manga-cli upsert-sfx --project <id> --page <pageId> --expected-version <v> --id <sfxId> --text <text> (--center <x,y> | --panel <panelId> --panel-center <rx,ry>) --size <w,h> [--stage draft|clean] [--panel <panelId>] [--rotation <deg>]",
+    "  guruguru-manga-cli upsert-sfx --project <id> --page <pageId> --expected-version <v> --id <sfxId> --text <text> (--center <x,y> | --panel <panelId> --panel-center <rx,ry>) --size <w,h> [--stage draft|clean] [--style auto|impact|sharp|electronic|rumble|subtle] [--orientation auto|horizontal|vertical] [--halo-style auto|solid|thin_invert|soft_glow|none] [--color <#rrggbb>] [--halo-color <#rrggbb>] [--halo-width <num>] [--panel <panelId>] [--rotation <deg>]",
     "Note: --panel-center is panel-relative [0..1]; --size <w,h> is in page-width normalized units (e.g. 0.24,0.10).",
   ].join("\n"),
   "get-page": [
@@ -935,7 +1007,7 @@ function usageText(): string {
     "  schema             [--command <commandType>]",
     "  presets            [--panel-count <1..6>]",
     "  parse-script       (--script <fountainPath> | --project <id>)",
-    "  match-layouts      (--json <demandsJson> | --file <path>) [--previous <presetId>] [--recent <id1,id2>] [--count <n>]",
+    "  match-layouts      (--json <demandsJson> | --file <path>) [--prefer-diagonal] [--previous <presetId>] [--recent <id1,id2>] [--count <n>]",
     "  projects",
     "  get-project        --project <id>",
     "  get-page           --project <id> --page <pageId>",
@@ -944,19 +1016,21 @@ function usageText(): string {
     "Project, Cast & Consistency Memory:",
     "  create-project     --title <title> [--id <id>] [--script <fountainPath>] [--dir rtl|ltr]",
     "  update-script      --project <id> --script <fountainPath>",
-    "  upsert-cast        --project <id> --id <castId> --name <name> --tier <principal|supporting|mob> --prompt <text>",
+    "  upsert-cast        --project <id> --id <castId> --name <name> --tier <principal|supporting|mob> --prompt <text> [--balloon-style <s>] [--telecom-style <s>] [--writing-mode <m>]",
     "  prepare-references --project <id> [--cast <castId>] [--variant <v>] [--role <role>] [--roles <r1,r2>] [--tag <tag>] [--prompt <text>] [--image <pngPath>] [--provider fake|comfy]",
-    "  upsert-section     --project <id> (--file <jsonPath> | --id <secId> --title <title> [--location <loc>] [--time <time>] [--order <n>] [--cast-variants <k=v,...>] [--bg-anchors <k=slotId,...>] [--props <s1,s2>] [--style-slot <slotId>])",
+    "  upsert-section     --project <id> (--file <jsonPath> | --id <secId> --title <title> [--location <loc>] [--time <time>] [--order <n>] [--cast-variants <k=v,...>] [--cast-conditions <k=v,...>] [--bg-anchors <k=slotId,...>] [--props <s1,s2>] [--prop-scales <k=v,...>] [--prop-specs <json>] [--style-slot <slotId>])",
     "",
     "Pages, Panels, 2D Stage Pawns, Balloons & SFX:",
     "  create-page        --project <id> [--id <pageId>] [--number <n>] [--section <storySectionId>] [--preset <presetId> | --template <json5Path>]",
-    "  update-panel       --project <id> --page <pageId> --expected-version <v> --panel <panelId> [--shot-scale closeup|medium|wide|establishing|none] [--bg-mode scene|effect|blank] [--view-tag <tag|none>]",
+    "  update-panel       --project <id> --page <pageId> --expected-version <v> --panel <panelId> [--shot-scale closeup|medium|wide|establishing|none] [--bg-mode scene|effect|blank] [--view-tag <tag|none>] [--crop <x,y,w,h|none>] [--active-props <id1,id2|none|inherit>]",
     "  set-protrusion     --project <id> --page <pageId> --expected-version <v> --panel <panelId> (--edges <top,right,bottom,left> [--margin <m>] [--halo <h>] | --clear)",
-    "  split-panel        --project <id> --page <pageId> --expected-version <v> --panel <panelId> --line <x1,y1,x2,y2> [--gutter <g>] [--new-panel-id <id>]",
-    "  upsert-pawn        --project <id> --page <pageId> --expected-version <v> --panel <panelId> --id <pawnId> --cast <castId> (--bbox <x1,y1,x2,y2> | --panel-bbox <rx1,ry1,rx2,ry2>) --facing <N|NE|E|SE|S|SW|W|NW> [--pose <note>] [--variant <v>] [--elevation <e>] [--allow-breakout]",
+    "  split-panel        --project <id> --page <pageId> --expected-version <v> --panel <panelId> (--line <x1,y1,x2,y2> | --angle <deg> [--ratio 0.5] [--axis horizontal|vertical]) [--gutter <g>] [--new-panel-id <id>]",
+    "  slide-boundary     --project <id> --page <pageId> --expected-version <v> --boundary <boundaryId> --delta <num>",
+    "  slant-boundary     --project <id> --page <pageId> --expected-version <v> --boundary <boundaryId> --angle <-40..40>",
+    "  upsert-pawn        --project <id> --page <pageId> --expected-version <v> --panel <panelId> --id <pawnId> --cast <castId> (--bbox <x1,y1,x2,y2> | --panel-bbox <rx1,ry1,rx2,ry2>) --facing <N|NE|E|SE|S|SW|W|NW> [--pose <note>] [--variant <v>] [--elevation <e>] [--held-prop <id>] [--condition <note>] [--allow-breakout]",
     "  add-pin            --project <id> --page <pageId> --expected-version <v> --panel <panelId> --id <pinId> --pos <x,y> --instruction <text> [--pawn <pawnId>] [--noun <noun>]",
     "  auto-balloons      --project <id> --page <pageId> --expected-version <v> --file <jsonPath> [--avoid-zones <jsonOrPath>] [--seed <n>]",
-    "  upsert-sfx         --project <id> --page <pageId> --expected-version <v> --id <sfxId> --text <text> (--center <x,y> | --panel <panelId> --panel-center <rx,ry>) --size <w,h> [--stage draft|clean] [--panel <panelId>] [--rotation <deg>]",
+    "  upsert-sfx         --project <id> --page <pageId> --expected-version <v> --id <sfxId> --text <text> (--center <x,y> | --panel <panelId> --panel-center <rx,ry>) --size <w,h> [--stage draft|clean] [--style <s..>] [--orientation <o..>] [--halo-style <h..>] [--color <#hex>] [--halo-color <#hex>] [--halo-width <num>] [--panel <panelId>] [--rotation <deg>]",
     "  render-sfx         --project <id> --page <pageId> --sfx <sfxId> [--stage draft|clean] [--provider fake|comfy]",
     "  exec               (--json <commandJson> | --file <commandJsonPath>)",
     "",
@@ -1135,6 +1209,7 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
           | Array<Record<string, unknown>>
           | {
               demands: Array<Record<string, unknown>>;
+              preferDiagonal?: boolean;
               previousLayoutId?: string;
               recentLayoutIds?: string[];
               count?: number;
@@ -1144,6 +1219,9 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
         const previous = optionalStringFlag(flags, "previous");
         const recent = optionalStringFlag(flags, "recent");
         const count = optionalStringFlag(flags, "count");
+        if (flags.get("prefer-diagonal") === true) {
+          payload.preferDiagonal = true;
+        }
         if (previous) payload.previousLayoutId = previous;
         if (recent) {
           payload.recentLayoutIds = recent
@@ -1266,10 +1344,59 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
           );
         }
         const appearancePrompt = optionalStringFlag(flags, "prompt") ?? "";
+        const balloonStyleRaw = optionalStringFlag(flags, "balloon-style");
+        const telecomStyleRaw = optionalStringFlag(flags, "telecom-style");
+        const writingModeRaw = optionalStringFlag(flags, "writing-mode");
+        let voiceProfile: CastVoiceProfile | undefined;
+        if (balloonStyleRaw || telecomStyleRaw || writingModeRaw) {
+          voiceProfile = {};
+          if (balloonStyleRaw) {
+            if (
+              !(WORKFLOW_SPEC.enums.balloonStyle as readonly string[]).includes(
+                balloonStyleRaw,
+              )
+            ) {
+              throw new Error(
+                `--balloon-style must be one of ${WORKFLOW_SPEC.enums.balloonStyle.join("|")}, got "${balloonStyleRaw}"`,
+              );
+            }
+            voiceProfile.balloonStyle =
+              balloonStyleRaw as CastBalloonStylePreference;
+          }
+          if (telecomStyleRaw) {
+            if (
+              telecomStyleRaw !== "telecom" &&
+              telecomStyleRaw !== "machine" &&
+              telecomStyleRaw !== "normal"
+            ) {
+              throw new Error(
+                `--telecom-style must be telecom|machine|normal, got "${telecomStyleRaw}"`,
+              );
+            }
+            voiceProfile.telecomStyle = telecomStyleRaw;
+          }
+          if (writingModeRaw) {
+            if (
+              writingModeRaw !== "vertical-rl" &&
+              writingModeRaw !== "horizontal-tb"
+            ) {
+              throw new Error(
+                `--writing-mode must be vertical-rl|horizontal-tb, got "${writingModeRaw}"`,
+              );
+            }
+            voiceProfile.writingMode = writingModeRaw;
+          }
+        }
         const { status, body } = await sendAgentCommand(serverUrl, {
           type: "upsert-cast",
           projectId,
-          cast: { id, name, tier: tierRaw, appearancePrompt },
+          cast: {
+            id,
+            name,
+            tier: tierRaw,
+            appearancePrompt,
+            ...(voiceProfile ? { voiceProfile } : {}),
+          },
         });
         writeOut(JSON.stringify(body, null, 2));
         return status >= 200 && status < 300 ? 0 : 1;
@@ -1381,6 +1508,16 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
           const propSpecs: SectionPayload["propSpecs"] = propSpecsRaw
             ? (JSON.parse(propSpecsRaw) as SectionPayload["propSpecs"])
             : {};
+          const propScalePairs = parseKeyValuePairs(
+            optionalStringFlag(flags, "prop-scales"),
+          );
+          for (const [k, scaleNote] of Object.entries(propScalePairs)) {
+            propSpecs[k] = {
+              ...(propSpecs[k] ?? {}),
+              scaleNote,
+              unique: propSpecs[k]?.unique ?? true,
+            };
+          }
           const castConditions = parseKeyValuePairs(
             optionalStringFlag(flags, "cast-conditions"),
           );
@@ -1443,6 +1580,8 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
         const shotScaleRaw = optionalStringFlag(flags, "shot-scale");
         const bgModeRaw = optionalStringFlag(flags, "bg-mode");
         const viewTagRaw = optionalStringFlag(flags, "view-tag");
+        const cropRaw = optionalStringFlag(flags, "crop");
+        const activePropsRaw = optionalStringFlag(flags, "active-props");
 
         const cmd: Extract<MangaCommand, { type: "update-panel-attributes" }> =
           {
@@ -1482,6 +1621,26 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
         }
         if (viewTagRaw) {
           cmd.viewTag = viewTagRaw === "none" ? null : viewTagRaw;
+        }
+        if (cropRaw) {
+          if (cropRaw === "none") {
+            cmd.crop = null;
+          } else {
+            const [cx, cy, cw, ch] = parseNumberTuple(cropRaw, 4, "crop");
+            cmd.crop = { x: cx!, y: cy!, width: cw!, height: ch! };
+          }
+        }
+        if (activePropsRaw) {
+          if (activePropsRaw === "inherit") {
+            cmd.activePropIds = null;
+          } else if (activePropsRaw === "none") {
+            cmd.activePropIds = [];
+          } else {
+            cmd.activePropIds = activePropsRaw
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+          }
         }
 
         const { status, body } = await sendAgentCommand(serverUrl, cmd);
@@ -1550,11 +1709,64 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
           requireStringFlag(flags, "expected-version"),
         );
         const panelId = requireStringFlag(flags, "panel");
-        const [x1, y1, x2, y2] = parseNumberTuple(
-          requireStringFlag(flags, "line"),
-          4,
-          "line",
-        );
+        const rawLine = optionalStringFlag(flags, "line");
+        const rawAngle = optionalStringFlag(flags, "angle");
+        if (!rawLine && !rawAngle) {
+          throw new Error(
+            "split-panel requires either --line <x1,y1,x2,y2> or --angle <deg> [--ratio 0.5] [--axis horizontal|vertical]",
+          );
+        }
+
+        let lineStart: [number, number];
+        let lineEnd: [number, number];
+        if (rawLine) {
+          const [x1, y1, x2, y2] = parseNumberTuple(rawLine, 4, "line");
+          lineStart = [x1!, y1!];
+          lineEnd = [x2!, y2!];
+        } else {
+          const angleDeg = Number(rawAngle);
+          if (!Number.isFinite(angleDeg) || Math.abs(angleDeg) > 80) {
+            throw new Error(
+              `--angle must be a finite number within [-80, 80], got "${rawAngle}"`,
+            );
+          }
+          const ratio = Number(optionalStringFlag(flags, "ratio") ?? "0.5");
+          if (!Number.isFinite(ratio) || ratio < 0.1 || ratio > 0.9) {
+            throw new Error(
+              `--ratio must be within [0.1, 0.9], got "${ratio}"`,
+            );
+          }
+          const axis = optionalStringFlag(flags, "axis") ?? "horizontal";
+          if (axis !== "horizontal" && axis !== "vertical") {
+            throw new Error(
+              `--axis must be horizontal|vertical, got "${axis}"`,
+            );
+          }
+          const page = await fetchPageRecord(serverUrl, projectId, pageId);
+          const panel = page.spec.panels.find((p) => p.id === panelId);
+          if (!panel) {
+            throw new Error(`Panel "${panelId}" not found on page "${pageId}"`);
+          }
+          const [px1, py1, px2, py2] = panelBounds(panel.shape);
+          const pw = px2 - px1;
+          const ph = py2 - py1;
+          const cx = axis === "vertical" ? px1 + pw * ratio : (px1 + px2) * 0.5;
+          const cy =
+            axis === "horizontal" ? py1 + ph * ratio : (py1 + py2) * 0.5;
+          const theta = (angleDeg * Math.PI) / 180;
+          const dx = axis === "horizontal" ? Math.cos(theta) : Math.sin(theta);
+          const dy = axis === "horizontal" ? Math.sin(theta) : Math.cos(theta);
+          const span = Math.hypot(pw, ph) * 1.25;
+          lineStart = [
+            Number((cx - dx * span).toFixed(5)),
+            Number((cy - dy * span).toFixed(5)),
+          ];
+          lineEnd = [
+            Number((cx + dx * span).toFixed(5)),
+            Number((cy + dy * span).toFixed(5)),
+          ];
+        }
+
         const gutter = Number(optionalStringFlag(flags, "gutter") ?? "0.02");
         const newPanelId = optionalStringFlag(flags, "new-panel-id");
 
@@ -1565,9 +1777,49 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
           expectedVersion,
           panelId,
           ...(newPanelId ? { newPanelId } : {}),
-          lineStart: [x1!, y1!],
-          lineEnd: [x2!, y2!],
+          lineStart,
+          lineEnd,
           gutter,
+        });
+        writeOut(JSON.stringify(body, null, 2));
+        return status >= 200 && status < 300 ? 0 : 1;
+      }
+
+      case "slide-boundary": {
+        const projectId = requireStringFlag(flags, "project");
+        const pageId = requireStringFlag(flags, "page");
+        const expectedVersion = Number(
+          requireStringFlag(flags, "expected-version"),
+        );
+        const boundaryId = requireStringFlag(flags, "boundary");
+        const delta = Number(requireStringFlag(flags, "delta"));
+        const { status, body } = await sendAgentCommand(serverUrl, {
+          type: "slide-shared-boundary",
+          projectId,
+          pageId,
+          expectedVersion,
+          boundaryId,
+          delta,
+        });
+        writeOut(JSON.stringify(body, null, 2));
+        return status >= 200 && status < 300 ? 0 : 1;
+      }
+
+      case "slant-boundary": {
+        const projectId = requireStringFlag(flags, "project");
+        const pageId = requireStringFlag(flags, "page");
+        const expectedVersion = Number(
+          requireStringFlag(flags, "expected-version"),
+        );
+        const boundaryId = requireStringFlag(flags, "boundary");
+        const angleDeg = Number(requireStringFlag(flags, "angle"));
+        const { status, body } = await sendAgentCommand(serverUrl, {
+          type: "slant-shared-boundary",
+          projectId,
+          pageId,
+          expectedVersion,
+          boundaryId,
+          angleDeg,
         });
         writeOut(JSON.stringify(body, null, 2));
         return status >= 200 && status < 300 ? 0 : 1;
@@ -1637,6 +1889,8 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
           );
         }
         const allowBreakout = flags.get("allow-breakout") === true;
+        const heldPropId = optionalStringFlag(flags, "held-prop");
+        const conditionNote = optionalStringFlag(flags, "condition");
 
         const { status, body } = await sendAgentCommand(serverUrl, {
           type: "upsert-stage-pawn",
@@ -1653,6 +1907,8 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
             ...(poseNote ? { poseNote } : {}),
             ...(elevationRaw ? { cameraElevation: elevationRaw } : {}),
             allowBreakout,
+            ...(heldPropId ? { heldPropId } : {}),
+            ...(conditionNote ? { conditionNote } : {}),
             zOrder: 0,
           },
         });
@@ -1768,6 +2024,10 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
           optionalStringFlag(flags, "rotation") ?? "0",
         );
         const rotation = (rotationDeg * Math.PI) / 180;
+        const color = optionalStringFlag(flags, "color") ?? "#000000";
+        const haloColor = optionalStringFlag(flags, "halo-color") ?? "#ffffff";
+        const haloWidthRaw = optionalStringFlag(flags, "halo-width");
+        const haloWidth = haloWidthRaw ? Number(haloWidthRaw) : 0.0055;
 
         const { status, body } = await sendAgentCommand(serverUrl, {
           type: "upsert-sfx",
@@ -1786,9 +2046,9 @@ export async function runAgentCli(ctx: CliRunContext): Promise<number> {
             sfxStyle: sfxStyleRaw as SfxStyle,
             sfxOrientation: sfxOrientationRaw as SfxOrientation,
             haloStyle: haloStyleRaw as SfxHaloStyle,
-            color: "#000000",
-            haloColor: "#ffffff",
-            haloWidth: 0.0055,
+            color,
+            haloColor,
+            haloWidth,
             renderedAssetPath: null,
           },
         });

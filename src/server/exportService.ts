@@ -127,12 +127,13 @@ function buildBalloonLayerSvgs(
 ): { fillSvg: string; strokeSvg: string; tailSvg: string | null } {
   const shape = normalizeBalloonShape(balloon.shape);
   const size = { x: balloon.size[0], y: balloon.size[1] };
-  const tail = balloon.tail
-    ? {
-        tip: { x: balloon.tail.tip[0], y: balloon.tail.tip[1] },
-        width: balloon.tail.width,
-      }
-    : undefined;
+  const tail =
+    balloon.tail && shape !== "jagged"
+      ? {
+          tip: { x: balloon.tail.tip[0], y: balloon.tail.tip[1] },
+          width: balloon.tail.width,
+        }
+      : undefined;
   const deg = (balloon.rotation * 180) / Math.PI;
   const transform = `scale(${widthPx}) translate(${balloon.center[0]} ${balloon.center[1]})${deg ? ` rotate(${deg})` : ""}`;
   const fill = escapeHtml(balloon.fill);

@@ -319,7 +319,7 @@ function rankOne(
   );
   if (wantsDiagonal) {
     if (features.hasDiagonal) reasons.push({ code: "diagonal-preferred" });
-    else roleCost += 2.2;
+    else roleCost += 7.5;
   } else if (features.hasDiagonal) {
     // 通常(中立)ビートでは直交レイアウトを既定首位に保ちつつ、反復ペナルティ(2.5)や多様候補枠で斜め案が自然に出るようにする
     roleCost += 1.1;
