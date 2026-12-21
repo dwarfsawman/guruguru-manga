@@ -32,10 +32,30 @@ import type {
 } from "./providers/types";
 import { startMangaServer, type RunningMangaServer } from "./server";
 
-function locatePhotocraftCli(): string {
-  const fromEnv = process.env.PHOTOCRAFT_CLI_BIN;
-  if (fromEnv && existsSync(fromEnv)) return fromEnv;
-  return "C:\\Program Files\\ArtCraft\\PhotoCraft\\photocraft-cli.exe";
+function locatePhotocraftCli(): string | null {
+  const fromEnv = process.env.PHOTOCRAFT_CLI_BIN?.trim();
+  if (fromEnv) {
+    if (!existsSync(fromEnv)) {
+      throw new Error(
+        `PHOTOCRAFT_CLI_BIN was set to '${fromEnv}' but does not exist`,
+      );
+    }
+    return fromEnv;
+  }
+
+  const defaultPath =
+    "C:\\Program Files\\ArtCraft\\PhotoCraft\\photocraft-cli.exe";
+  if (existsSync(defaultPath)) return defaultPath;
+
+  const fromPath = Bun.which("photocraft-cli");
+  if (fromPath) return fromPath;
+
+  if (process.env.GURUGURU_REQUIRE_PHOTOCRAFT === "1") {
+    throw new Error(
+      "photocraft-cli not found (set PHOTOCRAFT_CLI_BIN or install PhotoCraft); GURUGURU_REQUIRE_PHOTOCRAFT=1 is enabled",
+    );
+  }
+  return null;
 }
 
 describe("Phase 5 Pluggable DecisionProvider, SAM3 Auto-Repair, 2-Stage SFX, and PhotoCraft 5-Layer PSD/PDF E2E", () => {
@@ -715,35 +735,40 @@ describe("Phase 5 Pluggable DecisionProvider, SAM3 Auto-Repair, 2-Stage SFX, and
     expect(existsSync(psd350Path)).toBe(true);
     expect(existsSync(psd600Path)).toBe(true);
 
-    // Headless PhotoCraft CLI roundtrip verification on the exported PSDs!
+    // Headless PhotoCraft CLI roundtrip verification on the exported PSDs (skipped when PhotoCraft is not installed)
     const photocraftCli = locatePhotocraftCli();
-    expect(existsSync(photocraftCli)).toBe(true);
-    for (const psdPath of [psd350Path, psd600Path]) {
-      const infoProc = Bun.spawnSync(
-        [photocraftCli, "info", "--compact", psdPath],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-      expect(infoProc.exitCode).toBe(0);
-      const infoText = new TextDecoder().decode(infoProc.stdout);
-      for (const group of [
-        "Texts",
-        "Balloons",
-        "SFX_and_Figures",
-        "Panel_Frames",
-        "Panels",
-        "Paper",
-      ]) {
-        expect(infoText).toContain(group);
+    if (photocraftCli) {
+      for (const psdPath of [psd350Path, psd600Path]) {
+        const infoProc = Bun.spawnSync(
+          [photocraftCli, "info", "--compact", psdPath],
+          { stdout: "pipe", stderr: "pipe" },
+        );
+        expect(infoProc.exitCode).toBe(0);
+        const infoText = new TextDecoder().decode(infoProc.stdout);
+        for (const group of [
+          "Texts",
+          "Balloons",
+          "SFX_and_Figures",
+          "Panel_Frames",
+          "Panels",
+          "Paper",
+        ]) {
+          expect(infoText).toContain(group);
+        }
+        const roundtripPng = `${psdPath}.png`;
+        const convProc = Bun.spawnSync(
+          [photocraftCli, "convert", "--no-gpu", psdPath, roundtripPng],
+          { stdout: "pipe", stderr: "pipe" },
+        );
+        expect(convProc.exitCode).toBe(0);
+        const meta = await new Bun.Image(roundtripPng).metadata();
+        expect(meta.format).toBe("png");
+        expect(meta.width).toBeGreaterThan(300);
       }
-      const roundtripPng = `${psdPath}.png`;
-      const convProc = Bun.spawnSync(
-        [photocraftCli, "convert", "--no-gpu", psdPath, roundtripPng],
-        { stdout: "pipe", stderr: "pipe" },
+    } else {
+      console.warn(
+        "[phase5EndToEnd] Skipping photocraft-cli roundtrip verification: photocraft-cli not found (set PHOTOCRAFT_CLI_BIN to enable).",
       );
-      expect(convProc.exitCode).toBe(0);
-      const meta = await new Bun.Image(roundtripPng).metadata();
-      expect(meta.format).toBe("png");
-      expect(meta.width).toBeGreaterThan(300);
     }
 
     // Export PNG, PDF, Dialogue TXT, and Dialogue JSON via CLI
